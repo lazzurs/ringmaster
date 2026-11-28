@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.11](https://github.com/lazzurs/ringmaster/compare/v0.1.10...v0.1.11) (2026-11-28)
+
+
+### Features
+
+* capture guarantee, never report a capture that was not saved ([#30](https://github.com/lazzurs/ringmaster/issues/30)) ([9fd4022](https://github.com/lazzurs/ringmaster/commit/9fd4022732583e342cb62fc3980f92aaa3ba2058))
+
 ## [0.1.10](https://github.com/lazzurs/ringmaster/compare/v0.1.9...v0.1.10) (2026-11-28)
 
 
