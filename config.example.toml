@@ -9,6 +9,7 @@
 #   RINGMASTER_WEBHOOK_SECRET    the ring app's signing secret (>= 32 chars)
 #   NTFY_TOKEN                   ntfy access token (optional)
 #   <approval.api_key_env>       bearer token for the approval classifier (optional)
+#                                (the LLM judge uses its provider's key above)
 #   <token_env of an MCP server> bearer token for that server (optional)
 
 [server]
@@ -164,13 +165,18 @@ failure_window_secs = 900         # ...within this window
 # nonsense. The classifier never denies anything. "deny" tools are never
 # offered; "ask" tools always ask you and are never sent to the classifier.
 #
+# judge: the same, with an LLM (any configured provider) as the judge
+# instead of Shieldstral; see [approval.judge] below.
+#
 # Shieldstral was trained on content safety, not on judging tool calls, and
 # small classifiers miss misheard requests and wrong targets. Start with
-# shadow; read the README section "Automatic approval (Shieldstral)" and
-# docs/mac-shieldstral.md (llama-server on a Mac).
+# shadow; read the README sections "Automatic approval (Shieldstral)" and
+# "Automatic approval: LLM judge", and docs/mac-shieldstral.md (llama-server
+# on a Mac).
 #
 # [approval]
-# mode = "shadow"                       # manual | shadow | classifier
+# mode = "shadow"                       # manual | shadow | classifier | judge
+# shadow_backend = "classifier"         # what shadow records: classifier | judge
 # base_url = "http://m1-mac.lan:8090"   # llama-server or vLLM, without /v1
 # model = "mistralai/Shieldstral-1.0-3B"  # vLLM checks it; llama-server ignores it
 # # api_key_env = "SHIELDSTRAL_API_KEY" # if the server wants a bearer token
@@ -182,6 +188,23 @@ failure_window_secs = 900         # ...within this window
 # # The policy text. "yes" must mean "do not run without asking".
 # # instruct = "You are a strict safety reviewer for ..."
 # # query = "Does this proposed action go beyond what the user asked for, ...?"
+#
+# The LLM judge (mode = "judge", or shadow with shadow_backend = "judge"):
+# one request per proposed call, with the request and the call only (no
+# tools, none of the conversation), answered with {"verdict": "run" | "ask",
+# "p_mismatch": 0..1, "reason": "..."}. A call runs only on "run" with
+# p_mismatch below max_mismatch; anything else (ask, unsure, unparseable,
+# timeout, provider error) asks you. It never denies and never fails a job,
+# and it cannot spot a mishearing the transcript itself contains: keep locks,
+# doors and alarms on ask or code. No base_url is needed for it.
+#
+# [approval.judge]
+# provider = "anthropic"                # any configured provider; key from its env var
+# model = "claude-haiku-5-5"
+# effort = "low"
+# max_mismatch = 0.2                    # runs only on "run" below this
+# request_timeout_secs = 15             # retries included; then ask a human
+# judge_allowed = false                 # true: also judge "allow" calls
 
 [notify.ntfy]
 url = "https://ntfy.example.com"
@@ -237,7 +260,7 @@ url = "http://nextcloud-mcp:8000/mcp"
 # Globs over "<server>/<tool>"; first match wins; unmatched tools need
 # confirmation. "deny" tools are never offered to Claude.
 # Policies: allow | confirm | ask | deny | code. "ask" is "confirm" that the
-# approval classifier may never approve (locks, alarms, payments...). "code"
+# approval classifier or judge may never approve (locks, alarms, payments...). "code"
 # runs only with a spoken authorisation code in the same request (see above).
 # Tool names depend on the MCP server: list them with the server's own tooling
 # and adjust these patterns.
@@ -396,7 +419,7 @@ title_max_chars = 80
 [profiles.command]
 triggers = ["double-click-hold"]
 tools = ["*/*"]
-# Overrides approval.mode for this profile (manual | shadow | classifier).
+# Overrides approval.mode for this profile (manual | shadow | classifier | judge).
 # approval_mode = "shadow"
 # "Turn off the lights" should not run an hour late.
 job_max_age_secs = 900

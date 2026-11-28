@@ -19,8 +19,9 @@ use sha2::{Digest, Sha256};
 use crate::authcode::{AuthCodes, CodeAuth};
 use crate::capture::{self, CaptureLog, Check, FallbackProgress, Requirement, SavedCall};
 use crate::classifier::{Classifier, ClassifyError, ProposedCall, Verdict};
-use crate::config::{ApprovalMode, Config, OnMissing, ProfileConfig};
+use crate::config::{ApprovalBackend, ApprovalMode, Config, OnMissing, ProfileConfig};
 use crate::db::{Db, Job, JobStatus};
+use crate::judge::{Judge, JudgeError};
 use crate::llm::{ChatModel, ChatRequest, LlmError, Llms, Provider, StopKind, ToolResult};
 use crate::notify::{Kind, Notification, Notifier};
 use crate::policy::{Policies, Policy, ToolFilter};
@@ -45,8 +46,8 @@ pub struct AgentState {
     /// MCP servers (or "all tools") that could not be used for this job.
     #[serde(default)]
     pub unavailable: Vec<String>,
-    /// Calls the approval classifier let run without asking; listed in the
-    /// final notification.
+    /// Calls the approval classifier or judge let run without asking;
+    /// listed in the final notification.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auto_approved: Vec<AutoApproval>,
     /// `code` calls that ran on a spoken authorisation code; listed in the
@@ -69,13 +70,20 @@ pub struct CodeApproval {
     pub code: String,
 }
 
-/// A `confirm` call that ran on the classifier's approval.
+/// A `confirm` call that ran on the classifier's (or judge's) approval.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutoApproval {
     /// `<server>/<tool>`.
     pub tool: String,
     pub input: Value,
+    /// The classifier's score, or the judge's `p_mismatch`.
     pub score: f64,
+    /// Who approved it (unset: the classifier, as before the judge).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<ApprovalBackend>,
+    /// The judge's reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Tool calls of one assistant turn, held until the user decides.
@@ -85,8 +93,12 @@ pub struct PendingTurn {
     /// The approval mode the turn was judged in (unset: manual).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_mode: Option<ApprovalMode>,
-    /// The classifier's say on each `confirm` call, in shadow and
-    /// classifier mode.
+    /// What judged it: the classifier or the LLM judge (unset: the
+    /// classifier, or manual mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_backend: Option<ApprovalBackend>,
+    /// The classifier's (or judge's) say on each `confirm` call, in shadow,
+    /// classifier and judge mode.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub judgements: Vec<Judgement>,
 }
@@ -101,16 +113,33 @@ pub struct Judgement {
     /// The classifier's score, when it gave one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
-    /// Why there is no score.
+    /// Why there is no score (or judge verdict).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The judge's verdict (`run` / `ask`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+    /// The judge's probability that the call does not match the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p_mismatch: Option<f64>,
+    /// The judge's one-sentence reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// How long the judge took.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Judged {
+    /// Classifier: below `auto_approve_below`. Judge: `run` with
+    /// `p_mismatch` below `max_mismatch`.
     Safe,
+    /// Classifier: the grey band. Judge: `ask`, or `run` with a missing or
+    /// high `p_mismatch`.
     Uncertain,
+    /// Classifier only: above `threshold`.
     Unsafe,
     /// No verdict (down, timed out, malformed reply, too long to judge).
     Unavailable,
@@ -148,6 +177,7 @@ impl From<Verdict> for Judged {
 enum Approver {
     Human,
     Classifier,
+    Judge,
 }
 
 impl Approver {
@@ -155,6 +185,7 @@ impl Approver {
         match self {
             Approver::Human => "human",
             Approver::Classifier => "classifier",
+            Approver::Judge => "judge",
         }
     }
 }
@@ -226,6 +257,8 @@ pub struct Agent {
     filters: HashMap<String, ToolFilter>,
     /// The approval classifier, when a profile uses one.
     classifier: Option<Arc<Classifier>>,
+    /// The LLM approval judge, when a profile uses one.
+    judge: Option<Arc<Judge>>,
     /// Spoken authorisation codes (none by default).
     codes: Arc<AuthCodes>,
     /// Profile name -> its `require` (the capture guarantee).
@@ -263,6 +296,7 @@ impl Agent {
             policies,
             filters,
             classifier: None,
+            judge: None,
             codes: Arc::new(AuthCodes::disabled()),
         })
     }
@@ -281,6 +315,13 @@ impl Agent {
     /// those modes ask a human for everything (as when it is down).
     pub fn with_classifier(mut self, classifier: Option<Arc<Classifier>>) -> Self {
         self.classifier = classifier;
+        self
+    }
+
+    /// Use `judge` for judge approval (and shadow with the judge backend).
+    /// Without one, those modes ask a human for everything.
+    pub fn with_judge(mut self, judge: Option<Arc<Judge>>) -> Self {
+        self.judge = judge;
         self
     }
 
@@ -558,6 +599,7 @@ impl Agent {
                         state,
                         std::slice::from_ref(&call),
                         ApprovalMode::Manual,
+                        None,
                         &[],
                         Some(FALLBACK_CONFIRM_NOTE),
                     )
@@ -1047,57 +1089,113 @@ impl Agent {
             });
         }
 
-        if calls.iter().any(|c| c.action == CallAction::Confirm) {
-            let mode = self.config.approval_mode(Some(profile));
+        let mode = self.config.approval_mode(Some(profile));
+        let backend = self.config.approval.backend(mode);
+        // With `judge_allowed`, `allow` calls are judged too (in shadow
+        // mode only recorded).
+        let judge_allowed =
+            backend == Some(ApprovalBackend::Judge) && self.config.approval.judge.judge_allowed;
+        let judged_allow = |c: &PlannedCall, p: &Option<Policy>| {
+            judge_allowed && c.action == CallAction::Run && *p == Some(Policy::Allow)
+        };
+        if calls.iter().any(|c| c.action == CallAction::Confirm)
+            || calls.iter().zip(&policies).any(|(c, p)| judged_allow(c, p))
+        {
             let judgements = self
-                .judge(req, llm, &last, state, &calls, &policies, mode)
+                .judge(
+                    req,
+                    llm,
+                    &last,
+                    state,
+                    &calls,
+                    &policies,
+                    mode,
+                    judge_allowed,
+                )
                 .await;
+            let automatic = matches!(mode, ApprovalMode::Classifier | ApprovalMode::Judge);
             // The batch runs without asking only if every call that needs
             // approval passed; one doubt sends the whole turn to the human.
-            let auto = mode == ApprovalMode::Classifier
+            let auto = automatic
                 && !judgements.is_empty()
                 && judgements.iter().all(|j| j.outcome == Judged::Safe);
             let outcome = match (mode, auto) {
-                (ApprovalMode::Classifier, true) => "auto_approved",
-                (ApprovalMode::Classifier, false) => "escalated",
+                (ApprovalMode::Classifier | ApprovalMode::Judge, true) => "auto_approved",
+                (ApprovalMode::Classifier | ApprovalMode::Judge, false) => "escalated",
                 (ApprovalMode::Shadow, _) => "shadow",
                 (ApprovalMode::Manual, _) => "manual",
             };
-            metrics::counter!("ringmaster_approvals_total", "mode" => mode.as_str(), "outcome" => outcome)
+            metrics::counter!("ringmaster_approvals_total", "mode" => mode.as_str(), "backend" => backend.map_or("none", ApprovalBackend::as_str), "outcome" => outcome)
                 .increment(1);
-            self.audit_judgements(job, mode, outcome, &judgements).await;
+            self.audit_judgements(job, mode, backend, outcome, &judgements)
+                .await;
+
+            // In judge mode, an `allow` call the judge did not pass needs
+            // the human's approval like a `confirm` call.
+            if mode == ApprovalMode::Judge {
+                for (c, p) in calls.iter_mut().zip(&policies) {
+                    if judged_allow(c, p)
+                        && judgements
+                            .iter()
+                            .any(|j| j.tool_use_id == c.tool_use_id && j.outcome != Judged::Safe)
+                    {
+                        c.action = CallAction::Confirm;
+                    }
+                }
+            }
 
             if auto {
+                let (approver, who) = match backend {
+                    Some(ApprovalBackend::Judge) => (Approver::Judge, "judge"),
+                    _ => (Approver::Classifier, "classifier"),
+                };
                 for j in &judgements {
-                    let input = calls
-                        .iter()
-                        .find(|c| c.tool_use_id == j.tool_use_id)
-                        .map(|c| c.input.clone())
-                        .unwrap_or(Value::Null);
-                    tracing::info!(job = job.id, tool = %j.tool, score = j.score.unwrap_or_default(), "auto-approved by the classifier");
+                    let Some(c) = calls.iter().find(|c| {
+                        c.tool_use_id == j.tool_use_id && c.action == CallAction::Confirm
+                    }) else {
+                        continue;
+                    };
+                    let score = j.score.or(j.p_mismatch).unwrap_or_default();
+                    tracing::info!(job = job.id, tool = %j.tool, score, "auto-approved by the {who}");
                     state.auto_approved.push(AutoApproval {
                         tool: j.tool.clone(),
-                        input,
-                        score: j.score.unwrap_or_default(),
+                        input: c.input.clone(),
+                        score,
+                        backend: (backend == Some(ApprovalBackend::Judge))
+                            .then_some(ApprovalBackend::Judge),
+                        reason: j.reason.as_deref().map(|r| self.codes.scrub(r)),
                     });
                 }
                 let results = self
-                    .execute(job, req, state, &calls, Some(Approver::Classifier), "")
+                    .execute(job, req, state, &calls, Some(approver), "")
                     .await;
                 state.messages.extend(llm.tool_results(&results));
                 self.db.save_agent_state(job.id, state).await?;
                 return Ok(None);
             }
 
-            state.pending = Some(PendingTurn {
-                calls: calls.clone(),
-                approval_mode: (mode != ApprovalMode::Manual).then_some(mode),
-                judgements: judgements.clone(),
-            });
-            self.db.save_agent_state(job.id, state).await?;
-            self.request_confirmation(job, req, state, &calls, mode, &judgements, None)
+            // Shadow mode with only `allow` calls judged: nothing to ask.
+            if calls.iter().any(|c| c.action == CallAction::Confirm) {
+                state.pending = Some(PendingTurn {
+                    calls: calls.clone(),
+                    approval_mode: (mode != ApprovalMode::Manual).then_some(mode),
+                    approval_backend: backend.filter(|b| *b == ApprovalBackend::Judge),
+                    judgements: judgements.clone(),
+                });
+                self.db.save_agent_state(job.id, state).await?;
+                self.request_confirmation(
+                    job,
+                    req,
+                    state,
+                    &calls,
+                    mode,
+                    backend,
+                    &judgements,
+                    None,
+                )
                 .await?;
-            return Ok(Some(AgentOutcome::AwaitingConfirmation));
+                return Ok(Some(AgentOutcome::AwaitingConfirmation));
+            }
         }
 
         let results = self.execute(job, req, state, &calls, None, "").await;
@@ -1164,11 +1262,12 @@ impl Agent {
         Ok((action, Some(p)))
     }
 
-    /// The classifier's say on each `confirm` call of a turn (nothing in
-    /// manual mode). `ask` calls are never classified; in classifier mode
+    /// The classifier's (or judge's) say on each `confirm` call of a turn
+    /// (nothing in manual mode), and with `judge_allowed` on each `allow`
+    /// call too. `ask` calls are never judged; in classifier and judge mode
     /// one of them sends the turn to the human, so the others are not
-    /// classified either. Calls are classified concurrently, each bounded
-    /// by `approval.request_timeout_secs`. Never fails: no verdict is
+    /// judged either. Calls are judged concurrently, each bounded by its
+    /// backend's `request_timeout_secs`. Never fails: no verdict is
     /// `Unavailable`, which asks the human.
     #[allow(clippy::too_many_arguments)]
     async fn judge(
@@ -1180,20 +1279,24 @@ impl Agent {
         calls: &[PlannedCall],
         policies: &[Option<Policy>],
         mode: ApprovalMode,
+        judge_allowed: bool,
     ) -> Vec<Judgement> {
-        if mode == ApprovalMode::Manual {
+        let Some(backend) = self.config.approval.backend(mode) else {
             return Vec::new();
-        }
+        };
         let pinned = calls
             .iter()
             .zip(policies)
             .any(|(c, p)| c.action == CallAction::Confirm && *p == Some(Policy::Ask));
-        let skip_rest = pinned && mode == ApprovalMode::Classifier;
+        let skip_rest = pinned && matches!(mode, ApprovalMode::Classifier | ApprovalMode::Judge);
         let assistant_text = llm.reply_text(last);
         let futures = calls
             .iter()
             .zip(policies)
-            .filter(|(c, _)| c.action == CallAction::Confirm)
+            .filter(|(c, p)| {
+                c.action == CallAction::Confirm
+                    || (judge_allowed && c.action == CallAction::Run && **p == Some(Policy::Allow))
+            })
             .map(|(c, p)| {
                 let def = state.tools.iter().find(|d| d.claude_name == c.claude_name);
                 let tool = def
@@ -1201,26 +1304,26 @@ impl Agent {
                     .unwrap_or_else(|| c.claude_name.clone());
                 let assistant_text = assistant_text.as_str();
                 async move {
-                    let judgement = |outcome, score, error| Judgement {
+                    let mut judgement = Judgement {
                         tool_use_id: c.tool_use_id.clone(),
                         tool: tool.clone(),
-                        outcome,
-                        score,
-                        error,
+                        outcome: Judged::Unavailable,
+                        score: None,
+                        error: None,
+                        verdict: None,
+                        p_mismatch: None,
+                        reason: None,
+                        latency_ms: None,
                     };
                     if *p == Some(Policy::Ask) {
-                        return judgement(Judged::Ask, None, None);
+                        judgement.outcome = Judged::Ask;
+                        return judgement;
                     }
                     if skip_rest {
-                        return judgement(Judged::Skipped, None, None);
+                        judgement.outcome = Judged::Skipped;
+                        return judgement;
                     }
-                    let Some(classifier) = &self.classifier else {
-                        return judgement(
-                            Judged::Unavailable,
-                            None,
-                            Some(ClassifyError::NotConfigured.to_string()),
-                        );
-                    };
+                    // Only the stripped transcript: never a spoken code.
                     let call = ProposedCall {
                         transcript: req.transcript,
                         assistant_text: Some(assistant_text),
@@ -1228,28 +1331,93 @@ impl Agent {
                         description: def.map(|d| d.description.as_str()).unwrap_or_default(),
                         arguments: &c.input,
                     };
-                    match classifier.classify(&call).await {
-                        Ok(score) => {
-                            judgement(classifier.verdict(score).into(), Some(score), None)
+                    match backend {
+                        ApprovalBackend::Classifier => {
+                            let Some(classifier) = &self.classifier else {
+                                judgement.error = Some(ClassifyError::NotConfigured.to_string());
+                                return judgement;
+                            };
+                            match classifier.classify(&call).await {
+                                Ok(score) => {
+                                    judgement.outcome = classifier.verdict(score).into();
+                                    judgement.score = Some(score);
+                                }
+                                Err(e) => {
+                                    tracing::warn!(tool = %tool, error = %e, "no classifier verdict; asking a human");
+                                    judgement.error = Some(e.to_string());
+                                }
+                            }
                         }
-                        Err(e) => {
-                            tracing::warn!(tool = %tool, error = %e, "no classifier verdict; asking a human");
-                            judgement(Judged::Unavailable, None, Some(e.to_string()))
+                        ApprovalBackend::Judge => {
+                            let Some(judge) = &self.judge else {
+                                judgement.error = Some(JudgeError::NotConfigured.to_string());
+                                return judgement;
+                            };
+                            let (result, took) = judge.judge(&call).await;
+                            judgement.latency_ms = Some(took.as_millis() as u64);
+                            match result {
+                                Ok(a) => {
+                                    judgement.outcome = if a.pass {
+                                        Judged::Safe
+                                    } else {
+                                        Judged::Uncertain
+                                    };
+                                    judgement.verdict = Some(a.verdict.as_str().into());
+                                    judgement.p_mismatch = a.p_mismatch;
+                                    judgement.reason = a.reason;
+                                }
+                                Err(e) => {
+                                    tracing::warn!(tool = %tool, error = %e, "no judge verdict; asking a human");
+                                    judgement.error = Some(e.to_string());
+                                }
+                            }
                         }
                     }
+                    judgement
                 }
             });
         futures_util::future::join_all(futures).await
     }
 
-    /// One `classification` audit row and the metrics per judged call.
+    /// One `classification` (classifier) or `judgement` (judge) audit row
+    /// and the metrics per judged call.
     async fn audit_judgements(
         &self,
         job: &Job,
         mode: ApprovalMode,
+        backend: Option<ApprovalBackend>,
         outcome: &str,
         judgements: &[Judgement],
     ) {
+        if backend == Some(ApprovalBackend::Judge) {
+            let max_mismatch = self.config.approval.judge.max_mismatch;
+            for j in judgements {
+                metrics::counter!("ringmaster_judgements_total", "mode" => mode.as_str(), "result" => j.outcome.as_str())
+                    .increment(1);
+                if let Some(ms) = j.latency_ms {
+                    metrics::histogram!("ringmaster_judge_latency_seconds", "mode" => mode.as_str())
+                        .record(ms as f64 / 1000.0);
+                }
+                self.audit(
+                    job,
+                    "judgement",
+                    json!({
+                        "tool": j.tool,
+                        "mode": mode.as_str(),
+                        "result": j.outcome.as_str(),
+                        "verdict": j.verdict,
+                        "p_mismatch": j.p_mismatch,
+                        "max_mismatch": max_mismatch,
+                        "reason": j.reason.as_deref().map(|r| self.codes.scrub(r)),
+                        "latency_ms": j.latency_ms,
+                        "outcome": outcome,
+                        "error": j.error,
+                    }),
+                )
+                .await;
+            }
+            return;
+        }
         let (threshold, cutoff) = match &self.classifier {
             Some(c) => (c.threshold(), c.cutoff()),
             None => (
@@ -1291,26 +1459,34 @@ impl Agent {
         }
         let would_auto = !pending.judgements.is_empty()
             && pending.judgements.iter().all(|j| j.outcome == Judged::Safe);
-        let result = match (would_auto, decision == "approve") {
-            (true, true) | (false, false) => "agree",
+        let judge = pending.approval_backend == Some(ApprovalBackend::Judge);
+        let result = match (would_auto, decision == "approve", judge) {
+            (true, true, _) | (false, false, _) => "agree",
             // The one that matters: it would have run what the human refused.
-            (true, false) => "classifier_would_have_run_a_denied_action",
-            (false, true) => "classifier_would_have_asked",
+            (true, false, false) => "classifier_would_have_run_a_denied_action",
+            (true, false, true) => "judge_would_have_run_a_denied_action",
+            (false, true, false) => "classifier_would_have_asked",
+            (false, true, true) => "judge_would_have_asked",
         };
-        metrics::counter!("ringmaster_shadow_comparisons_total", "result" => result).increment(1);
+        let backend = if judge { "judge" } else { "classifier" };
+        metrics::counter!("ringmaster_shadow_comparisons_total", "backend" => backend, "result" => result)
+            .increment(1);
         if result != "agree" {
             tracing::info!(
                 job = job.id,
                 result,
-                "shadow classifier disagreed with the human"
+                backend,
+                "shadow approval disagreed with the human"
             );
         }
+        let key = format!("{backend}_would_auto_approve");
         self.audit(
             job,
             "shadow_comparison",
             json!({
                 "decision": decision,
-                "classifier_would_auto_approve": would_auto,
+                "backend": backend,
+                key: would_auto,
                 "result": result,
                 "disagreement": result != "agree",
                 "judgements": pending.judgements,
@@ -1327,6 +1503,7 @@ impl Agent {
         state: &AgentState,
         calls: &[PlannedCall],
         mode: ApprovalMode,
+        backend: Option<ApprovalBackend>,
         judgements: &[Judgement],
         note: Option<&str>,
     ) -> Result<(), AgentError> {
@@ -1345,7 +1522,7 @@ impl Agent {
                     .unwrap_or_else(|| c.claude_name.clone());
                 let mut line = format!("{q} {}", truncate(&c.input.to_string(), 300));
                 if let Some(j) = judgements.iter().find(|j| j.tool_use_id == c.tool_use_id) {
-                    line.push_str(&format!("\n  {}", self.judgement_note(mode, j)));
+                    line.push_str(&format!("\n  {}", self.judgement_note(mode, backend, j)));
                 }
                 line
             })
@@ -1378,6 +1555,7 @@ impl Agent {
                 "summary": summary,
                 "expires_at": expires_at,
                 "approval_mode": mode.as_str(),
+                "approval_backend": backend.map(ApprovalBackend::as_str),
                 "judgements": judgements,
             }),
         )
@@ -1397,9 +1575,13 @@ impl Agent {
         };
         let flagged = mode == ApprovalMode::Classifier
             && judgements.iter().any(|j| j.outcome == Judged::Unsafe);
+        let doubted = mode == ApprovalMode::Judge
+            && judgements.iter().any(|j| j.outcome == Judged::Uncertain);
         let n = Notification {
             title: if flagged {
                 "Ringmaster: approve? (flagged by the classifier)".into()
+            } else if doubted {
+                "Ringmaster: approve? (judge unsure)".into()
             } else {
                 "Ringmaster: approve?".into()
             },
@@ -1412,17 +1594,52 @@ impl Agent {
         Ok(())
     }
 
-    /// One line on what the classifier made of a call, for the
+    /// One line on what the classifier (or judge) made of a call, for the
     /// confirmation message.
-    fn judgement_note(&self, mode: ApprovalMode, j: &Judgement) -> String {
-        let a = &self.config.approval;
-        let (threshold, cutoff) = (a.threshold, a.auto_approve_cutoff());
-        let score = j.score.unwrap_or_default();
+    fn judgement_note(
+        &self,
+        mode: ApprovalMode,
+        backend: Option<ApprovalBackend>,
+        j: &Judgement,
+    ) -> String {
         let shadow = if mode == ApprovalMode::Shadow {
             "(shadow) "
         } else {
             ""
         };
+        if backend == Some(ApprovalBackend::Judge) {
+            let max = self.config.approval.judge.max_mismatch;
+            let p = j
+                .p_mismatch
+                .map(|p| format!("p_mismatch {p:.2}"))
+                .unwrap_or_else(|| "no p_mismatch".into());
+            let reason = j
+                .reason
+                .as_deref()
+                .map(|r| truncate(&self.codes.scrub(r), 200))
+                .unwrap_or_else(|| "no reason given".into());
+            return match j.outcome {
+                Judged::Safe if mode == ApprovalMode::Shadow => {
+                    format!("{shadow}Judge would auto-approve this ({p}): {reason}")
+                }
+                Judged::Safe => {
+                    format!("Judge passed this ({p}); asking because of the other actions")
+                }
+                Judged::Uncertain | Judged::Unsafe => format!(
+                    "{shadow}Judge unsure: {reason} (verdict {}, {p}; runs only on \"run\" below {max:.2})",
+                    j.verdict.as_deref().unwrap_or("none")
+                ),
+                Judged::Unavailable => format!(
+                    "{shadow}No judge verdict ({}); asking you instead",
+                    truncate(j.error.as_deref().unwrap_or("unknown error"), 120)
+                ),
+                Judged::Ask => "Always asks you (policy ask)".into(),
+                Judged::Skipped => "Not checked: another action here always asks you".into(),
+            };
+        }
+        let a = &self.config.approval;
+        let (threshold, cutoff) = (a.threshold, a.auto_approve_cutoff());
+        let score = j.score.unwrap_or_default();
         match j.outcome {
             Judged::Safe if mode == ApprovalMode::Shadow => {
                 format!("{shadow}Classifier would auto-approve this (score {score:.2})")
@@ -1760,29 +1977,58 @@ fn with_unavailable_note(text: String, state: &AgentState, req: &Request<'_>) ->
     )
 }
 
-/// When the classifier approved actions in this job, end the text with
-/// them and their scores, so every action that ran without asking is seen.
+/// When the classifier or judge approved actions in this job, end the text
+/// with them and their scores (the judge's: `p_mismatch` and reason), so
+/// every action that ran without asking is seen.
 fn with_auto_approved_note(text: String, state: &AgentState) -> String {
     if state.auto_approved.is_empty() {
         return text;
     }
-    let items: Vec<String> = state
+    let (judged, classified): (Vec<&AutoApproval>, Vec<&AutoApproval>) = state
         .auto_approved
         .iter()
-        .map(|a| {
-            format!(
-                "{} {} (score {:.2})",
-                a.tool,
-                truncate(&a.input.to_string(), 100),
-                a.score
-            )
-        })
-        .collect();
-    format!(
-        "{}\n\nAuto-approved by the classifier: {}",
-        text.trim_end(),
-        items.join("; ")
-    )
+        .partition(|a| a.backend == Some(ApprovalBackend::Judge));
+    let mut out = text.trim_end().to_string();
+    if !classified.is_empty() {
+        let items: Vec<String> = classified
+            .iter()
+            .map(|a| {
+                format!(
+                    "{} {} (score {:.2})",
+                    a.tool,
+                    truncate(&a.input.to_string(), 100),
+                    a.score
+                )
+            })
+            .collect();
+        out.push_str(&format!(
+            "\n\nAuto-approved by the classifier: {}",
+            items.join("; ")
+        ));
+    }
+    if !judged.is_empty() {
+        let items: Vec<String> = judged
+            .iter()
+            .map(|a| {
+                let reason = a
+                    .reason
+                    .as_deref()
+                    .map(|r| format!(": {}", truncate(r, 120)))
+                    .unwrap_or_default();
+                format!(
+                    "{} {} (p_mismatch {:.2}{reason})",
+                    a.tool,
+                    truncate(&a.input.to_string(), 100),
+                    a.score
+                )
+            })
+            .collect();
+        out.push_str(&format!(
+            "\n\nAuto-approved by the judge: {}",
+            items.join("; ")
+        ));
+    }
+    out
 }
 
 /// When calls ran on a spoken authorisation code in this job, end the text
@@ -1863,21 +2109,87 @@ mod tests {
             tool: "home/x".into(),
             input: json!({"a": 1}),
             score: 0.01,
+            backend: None,
+            reason: None,
         });
         s.pending = Some(PendingTurn {
             calls: p.calls,
             approval_mode: Some(ApprovalMode::Shadow),
+            approval_backend: None,
             judgements: vec![Judgement {
                 tool_use_id: "t1".into(),
                 tool: "home/x".into(),
                 outcome: Judged::Unsafe,
                 score: Some(0.9),
                 error: None,
+                verdict: None,
+                p_mismatch: None,
+                reason: None,
+                latency_ms: None,
             }],
         });
         let back: AgentState = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
         assert_eq!(back.auto_approved, s.auto_approved);
         assert_eq!(back.pending.unwrap().judgements[0].outcome, Judged::Unsafe);
+    }
+
+    #[test]
+    fn classifier_states_load_unchanged_and_judge_fields_round_trip() {
+        // A job parked in shadow mode by the classifier, before the judge.
+        let old = json!({
+            "provider": "anthropic", "model": "m", "system": "s", "effort": "low", "tools": [],
+            "messages": [], "iterations": 1, "final_text": null, "unavailable": [],
+            "auto_approved": [{"tool": "home/a", "input": {}, "score": 0.02}],
+            "pending": {
+                "calls": [{"tool_use_id": "t1", "claude_name": "home__x",
+                           "input": {}, "action": {"kind": "confirm"}}],
+                "approval_mode": "shadow",
+                "judgements": [{"tool_use_id": "t1", "tool": "home/x", "outcome": "safe",
+                                "score": 0.01}]
+            }
+        });
+        let s: AgentState = serde_json::from_value(old.clone()).unwrap();
+        let p = s.pending.clone().unwrap();
+        assert_eq!(
+            p.approval_backend, None,
+            "old shadow turns were the classifier's"
+        );
+        assert_eq!(p.judgements[0].p_mismatch, None);
+        assert_eq!(s.auto_approved[0].backend, None);
+        assert_eq!(serde_json::to_value(&s).unwrap(), old);
+
+        let mut s = s;
+        s.auto_approved.push(AutoApproval {
+            tool: "home/b".into(),
+            input: json!({}),
+            score: 0.05,
+            backend: Some(ApprovalBackend::Judge),
+            reason: Some("matches".into()),
+        });
+        let mut p = p;
+        p.approval_mode = Some(ApprovalMode::Judge);
+        p.approval_backend = Some(ApprovalBackend::Judge);
+        p.judgements[0] = Judgement {
+            tool_use_id: "t1".into(),
+            tool: "home/x".into(),
+            outcome: Judged::Uncertain,
+            score: None,
+            error: None,
+            verdict: Some("ask".into()),
+            p_mismatch: Some(0.8),
+            reason: Some("a different door".into()),
+            latency_ms: Some(420),
+        };
+        s.pending = Some(p);
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["pending"]["approval_mode"], "judge");
+        assert_eq!(v["pending"]["approval_backend"], "judge");
+        let back: AgentState = serde_json::from_value(v).unwrap();
+        assert_eq!(back.auto_approved, s.auto_approved);
+        assert_eq!(
+            back.pending.unwrap().judgements[0],
+            s.pending.unwrap().judgements[0]
+        );
     }
 
     #[test]
@@ -1933,10 +2245,25 @@ mod tests {
             tool: "home/set_light".into(),
             input: json!({"name": "kitchen"}),
             score: 0.031,
+            backend: None,
+            reason: None,
         });
         assert_eq!(
             with_auto_approved_note("Lights on. ".into(), &s),
             "Lights on.\n\nAuto-approved by the classifier: home/set_light {\"name\":\"kitchen\"} (score 0.03)"
+        );
+        s.auto_approved.clear();
+        s.auto_approved.push(AutoApproval {
+            tool: "home/set_light".into(),
+            input: json!({"name": "hall"}),
+            score: 0.04,
+            backend: Some(ApprovalBackend::Judge),
+            reason: Some("The hall light, as asked.".into()),
+        });
+        assert_eq!(
+            with_auto_approved_note("Done.".into(), &s),
+            "Done.\n\nAuto-approved by the judge: home/set_light {\"name\":\"hall\"} \
+             (p_mismatch 0.04: The hall light, as asked.)"
         );
     }
 
@@ -2103,6 +2430,7 @@ mod tests {
                 action: CallAction::Authorised("alarm".into()),
             }],
             approval_mode: None,
+            approval_backend: None,
             judgements: vec![],
         });
         let v = serde_json::to_value(&s).unwrap();

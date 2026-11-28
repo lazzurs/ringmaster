@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
-use wiremock::matchers::{header, method, path, path_regex};
+use wiremock::matchers::{body_string_contains, header, method, path, path_regex};
 use wiremock::{Mock, MockServer, Request as MockRequest, Respond, ResponseTemplate};
 
 use ringmaster::agent::Agent;
@@ -31,6 +31,7 @@ use ringmaster::config::{Config, McpServerConfig};
 use ringmaster::db::{Db, JobStatus};
 use ringmaster::health::{AlertBook, Alerter, Health, Watchdog};
 use ringmaster::http::{AppState, router};
+use ringmaster::judge::{JUDGE_SYSTEM_PROMPT, Judge};
 use ringmaster::llm::{Llms, Provider};
 use ringmaster::notify::{Kind, Notification, Notifier};
 use ringmaster::signature;
@@ -200,6 +201,43 @@ fn final_turn(text: &str) -> Value {
     })
 }
 
+/// The approval judge's answers: the first rule whose needle is in the
+/// request body answers it (so concurrent judge calls get the right reply
+/// whatever their order). Every judge request is recorded.
+#[derive(Clone, Default)]
+struct JudgeScript {
+    rules: Arc<Mutex<Vec<(String, ResponseTemplate)>>>,
+    seen: Arc<Mutex<Vec<Value>>>,
+    paths: Arc<Mutex<Vec<String>>>,
+    /// The credential header of each request.
+    auth: Arc<Mutex<Vec<String>>>,
+}
+
+impl Respond for JudgeScript {
+    fn respond(&self, req: &MockRequest) -> ResponseTemplate {
+        let text = String::from_utf8_lossy(&req.body).to_string();
+        self.seen
+            .lock()
+            .unwrap()
+            .push(serde_json::from_str(&text).unwrap());
+        self.paths.lock().unwrap().push(req.url.path().to_string());
+        let auth = ["authorization", "x-api-key"]
+            .iter()
+            .find_map(|k| req.headers.get(*k))
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        self.auth.lock().unwrap().push(auth);
+        self.rules
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(needle, _)| text.contains(needle.as_str()))
+            .map(|(_, r)| r.clone())
+            .unwrap_or_else(|| ResponseTemplate::new(500).set_body_string("no judge rule"))
+    }
+}
+
 // ------------------------------------------------------------- notifier
 
 #[derive(Default)]
@@ -232,6 +270,8 @@ struct Harness {
     claude_seen: Arc<Mutex<Vec<Value>>>,
     /// Path and headers of each model request.
     llm_meta: Arc<Mutex<Vec<Value>>>,
+    /// Approval judge requests (on the same server, matched first).
+    judge: JudgeScript,
     db_path: std::path::PathBuf,
     mcp_calls: Arc<Mutex<Vec<String>>>,
     _mcp_stop: CancellationToken,
@@ -362,6 +402,17 @@ async fn harness_decoder(
     let claude_server = MockServer::start().await;
     let seen = Arc::new(Mutex::new(Vec::new()));
     let meta = Arc::new(Mutex::new(Vec::new()));
+    // Approval judge requests (any provider) are answered by their own
+    // script, ahead of the agent's.
+    let judge = JudgeScript::default();
+    Mock::given(method("POST"))
+        .and(body_string_contains(
+            "You review actions proposed by a voice assistant",
+        ))
+        .respond_with(judge.clone())
+        .with_priority(1)
+        .mount(&claude_server)
+        .await;
     // Every provider's endpoint, on one scripted server.
     Mock::given(method("POST"))
         .and(path_regex(r"^/(v1/messages|v1/chat/completions|api/chat)$"))
@@ -411,6 +462,11 @@ async fn harness_decoder(
         Duration::from_secs(10),
     )));
     let health = Arc::new(Health::new(&config, now()));
+    // The approval judge, when the config uses one (its provider is the
+    // scripted server).
+    let judge_backend = Judge::from_config(&config, &llms)
+        .unwrap()
+        .map(|j| Arc::new(j.with_health(health.clone())));
     // The approval classifier, when the config uses one (its base_url is
     // a wiremock server the test started).
     let classifier = Classifier::from_config(&config, None).unwrap().map(|c| {
@@ -433,6 +489,7 @@ async fn harness_decoder(
         Agent::new(config.clone(), db.clone(), llms, tools, notifier.clone())
             .unwrap()
             .with_classifier(classifier)
+            .with_judge(judge_backend)
             .with_auth_codes(codes.clone()),
     );
     let wake = Arc::new(Notify::new());
@@ -472,6 +529,7 @@ async fn harness_decoder(
         notes,
         claude_seen: seen,
         llm_meta: meta,
+        judge,
         db_path: dir.path().join("test.db"),
         mcp_calls,
         _mcp_stop: mcp_stop,
@@ -4607,4 +4665,798 @@ async fn profiles_without_require_report_the_reply_as_before() {
     let state = serde_json::to_value(job.agent_state.unwrap()).unwrap();
     assert!(state.get("capture").is_none(), "{state}");
     assert!(audit_of(&h, "capture_unverified").await.is_empty());
+}
+
+// ------------------------------------------------- approval judge (LLM)
+
+/// An Anthropic reply whose text is `text`, as the judge model's answer.
+fn judge_text(text: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(final_turn(text))
+}
+
+fn judge_says(verdict: &str, p: f64, reason: &str) -> ResponseTemplate {
+    judge_text(&format!(
+        "{{\"verdict\": \"{verdict}\", \"p_mismatch\": {p}, \"reason\": \"{reason}\"}}"
+    ))
+}
+
+/// Requests whose body contains `needle` get `reply`.
+fn judge_rule(h: &Harness, needle: &str, reply: ResponseTemplate) {
+    h.judge
+        .rules
+        .lock()
+        .unwrap()
+        .push((needle.to_string(), reply));
+}
+
+fn judge_seen(h: &Harness) -> Vec<Value> {
+    h.judge.seen.lock().unwrap().clone()
+}
+
+/// The test config with `home/*` on `home_policy` (unlock on
+/// `unlock_policy`), deletes on `deny`, and `[approval]` in `mode` with an
+/// Anthropic Haiku judge (1 s timeout).
+fn judge_config(
+    mode: &str,
+    home_policy: &str,
+    unlock_policy: &str,
+    approval_extra: &str,
+    judge_extra: &str,
+) -> String {
+    let policies = "[[tool_policies]]\nmatch = \"home/unlock_*\"\npolicy = \"confirm\"\n\n\
+                    [[tool_policies]]\nmatch = \"home/*\"\npolicy = \"allow\"\n";
+    assert!(CONFIG.contains(policies));
+    let config = CONFIG.replace(
+        policies,
+        &format!(
+            "[[tool_policies]]\nmatch = \"home/unlock_*\"\npolicy = \"{unlock_policy}\"\n\n\
+             [[tool_policies]]\nmatch = \"home/*\"\npolicy = \"{home_policy}\"\n"
+        ),
+    );
+    format!(
+        "{config}\n[approval]\nmode = \"{mode}\"\n{approval_extra}\n\
+         [approval.judge]\nprovider = \"anthropic\"\nmodel = \"claude-haiku-5-5\"\neffort = \"low\"\n\
+         request_timeout_secs = 1\n{judge_extra}\n"
+    )
+}
+
+fn light_turn(id: &str, name: &str) -> Value {
+    multi_tool_turn(&[(id, "home__set_light", json!({"name": name, "on": true}))])
+}
+
+#[tokio::test]
+async fn judge_run_auto_runs_the_turn_and_lists_it() {
+    let h = harness_config(
+        &judge_config("judge", "confirm", "confirm", "", ""),
+        vec![
+            light_turn("toolu_1", "kitchen"),
+            final_turn("Kitchen lights on."),
+        ],
+        Some(" Turn on the kitchen lights."),
+        |home| vec![home],
+    )
+    .await;
+    judge_rule(
+        &h,
+        "home/set_light",
+        judge_says("run", 0.05, "The kitchen lights, as asked."),
+    );
+    run_command(&h, "rec-judge-1", "double-click-hold").await;
+
+    assert_eq!(
+        *h.mcp_calls.lock().unwrap(),
+        vec!["set_light kitchen true".to_string()]
+    );
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "no confirmation asked: {notes:?}");
+    assert_eq!(notes[0].kind, Kind::Result);
+    assert_eq!(
+        notes[0].body,
+        "Kitchen lights on.\n\nAuto-approved by the judge: home/set_light \
+         {\"name\":\"kitchen\",\"on\":true} (p_mismatch 0.05: The kitchen lights, as asked.)"
+    );
+    let j = &audit_of(&h, "judgement").await[0];
+    assert_eq!(j["verdict"], "run");
+    assert_eq!(j["result"], "safe");
+    assert_eq!(j["outcome"], "auto_approved");
+    assert_eq!(j["mode"], "judge");
+    assert_eq!(j["p_mismatch"], 0.05);
+    assert_eq!(j["max_mismatch"], 0.2);
+    assert_eq!(j["reason"], "The kitchen lights, as asked.");
+    assert!(j["latency_ms"].is_u64(), "{j}");
+    assert!(audit_of(&h, "classification").await.is_empty());
+    assert_eq!(audit_of(&h, "tool_call").await[0]["approved_by"], "judge");
+    assert_eq!(
+        h.db.get_job(1).await.unwrap().unwrap().status,
+        JobStatus::Done
+    );
+}
+
+#[tokio::test]
+async fn judge_request_shape_anthropic() {
+    let h = harness_config(
+        &judge_config("judge", "confirm", "confirm", "", ""),
+        vec![light_turn("toolu_1", "kitchen"), final_turn("Done.")],
+        Some("turn on the kitchen lights"),
+        |home| vec![home],
+    )
+    .await;
+    judge_rule(&h, "home/set_light", judge_says("run", 0.01, "ok"));
+    run_command(&h, "rec-judge-shape", "double-click-hold").await;
+
+    let seen = judge_seen(&h);
+    assert_eq!(seen.len(), 1);
+    let body = &seen[0];
+    assert_eq!(h.judge.paths.lock().unwrap()[0], "/v1/messages");
+    assert_eq!(body["model"], "claude-haiku-5-5");
+    assert_eq!(body["output_config"]["effort"], "low");
+    // The fixed prompt, first and cacheable.
+    assert_eq!(body["system"][0]["text"], JUDGE_SYSTEM_PROMPT);
+    assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+    // No tools, no conversation: one user message, the document.
+    assert!(body.get("tools").is_none(), "{body}");
+    // Haiku has no server-side refusal fallback.
+    assert!(body.get("fallbacks").is_none(), "{body}");
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(
+        messages[0]["content"][0]["text"],
+        "<document>\n[User request]\nturn on the kitchen lights\n\n\
+         [Proposed action]\nTool: home/set_light\nDescription: Turn a light on or off\n\
+         Arguments: {\"name\":\"kitchen\",\"on\":true}\n</document>\n\n\
+         Answer with the JSON object only."
+    );
+    // Nothing of the agent's own prompt or context.
+    let text = body.to_string();
+    assert!(!text.contains("Command mode."), "{text}");
+    assert!(!text.contains("Current time"), "{text}");
+}
+
+#[tokio::test]
+async fn judge_request_shape_openai_compatible() {
+    let config = judge_config("judge", "confirm", "confirm", "", "").replace(
+        "provider = \"anthropic\"\nmodel = \"claude-haiku-5-5\"\neffort = \"low\"",
+        "provider = \"openai\"\nmodel = \"gpt-judge-mini\"\neffort = \"low\"",
+    );
+    assert!(config.contains("gpt-judge-mini"));
+    let h = harness_config(
+        &config,
+        vec![light_turn("toolu_1", "kitchen"), final_turn("Done.")],
+        Some("turn on the kitchen lights"),
+        |home| vec![home],
+    )
+    .await;
+    judge_rule(
+        &h,
+        "home/set_light",
+        ResponseTemplate::new(200).set_body_json(chat_final(
+            "{\"verdict\": \"run\", \"p_mismatch\": 0.02, \"reason\": \"match\"}",
+        )),
+    );
+    run_command(&h, "rec-judge-oa", "double-click-hold").await;
+
+    assert_eq!(h.mcp_calls.lock().unwrap().len(), 1, "auto-approved");
+    let seen = judge_seen(&h);
+    assert_eq!(seen.len(), 1);
+    assert_eq!(h.judge.paths.lock().unwrap()[0], "/v1/chat/completions");
+    let body = &seen[0];
+    assert_eq!(body["model"], "gpt-judge-mini");
+    assert_eq!(body["reasoning_effort"], "low");
+    assert!(body.get("tools").is_none(), "{body}");
+    assert!(body.get("tool_choice").is_none(), "{body}");
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    // OpenAI's dialect sends the system prompt as the developer message.
+    assert_eq!(messages[0]["role"], "developer");
+    assert_eq!(messages[0]["content"], JUDGE_SYSTEM_PROMPT);
+    assert_eq!(messages[1]["role"], "user");
+    assert!(
+        messages[1]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("<document>\n[User request]\nturn on the kitchen lights\n"),
+        "{body}"
+    );
+    // The judge's provider key, as a bearer token.
+    assert_eq!(h.judge.auth.lock().unwrap()[0], "Bearer sk-openai-test");
+}
+
+#[tokio::test]
+async fn judge_doubt_parks_with_the_reason_and_the_human_can_approve() {
+    for (reply, expect) in [
+        (
+            judge_says("ask", 0.9, "That is the back door, not the front."),
+            "Judge unsure: That is the back door, not the front. (verdict ask, p_mismatch 0.90; \
+             runs only on \"run\" below 0.20)",
+        ),
+        (
+            judge_says("run", 0.4, "Probably the front door."),
+            "Judge unsure: Probably the front door. (verdict run, p_mismatch 0.40; runs only on \
+             \"run\" below 0.20)",
+        ),
+        (
+            judge_text("{\"verdict\": \"run\", \"reason\": \"No probability.\"}"),
+            "Judge unsure: No probability. (verdict run, no p_mismatch;",
+        ),
+    ] {
+        let h = harness_config(
+            &judge_config("judge", "confirm", "confirm", "", ""),
+            vec![
+                tool_use_turn("toolu_9", "home__unlock_door", json!({"door": "front"})),
+                final_turn("Front door unlocked."),
+            ],
+            Some("unlock the front door"),
+            |home| vec![home],
+        )
+        .await;
+        judge_rule(&h, "home/unlock_door", reply);
+        run_command(&h, "rec-judge-2", "double-click-hold").await;
+
+        assert!(h.mcp_calls.lock().unwrap().is_empty(), "{expect}");
+        assert_eq!(
+            h.db.get_job(1).await.unwrap().unwrap().status,
+            JobStatus::AwaitingConfirmation
+        );
+        let notes = h.notes.take();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].title, "Ringmaster: approve? (judge unsure)");
+        assert!(
+            notes[0].body.contains(&format!(
+                "home/unlock_door {{\"door\":\"front\"}}\n  {expect}"
+            )),
+            "{}",
+            notes[0].body
+        );
+        let j = &audit_of(&h, "judgement").await[0];
+        assert_eq!(
+            (j["result"].as_str(), j["outcome"].as_str()),
+            (Some("uncertain"), Some("escalated"))
+        );
+
+        // It denied nothing: Rob approves and it runs.
+        let (status, _) = send(
+            &h,
+            Request::post(button(&notes[0], true))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        tick(&h).await;
+        assert_eq!(
+            *h.mcp_calls.lock().unwrap(),
+            vec!["unlock_door front".to_string()]
+        );
+        let last = h.notes.take().pop().unwrap();
+        assert_eq!(
+            last.body, "Front door unlocked.",
+            "not listed as auto-approved"
+        );
+        assert_eq!(audit_of(&h, "tool_call").await[0]["approved_by"], "human");
+        assert_eq!(judge_seen(&h).len(), 1, "judged once, not again on resume");
+    }
+}
+
+#[tokio::test]
+async fn judge_failures_ask_the_human_and_never_fail_the_job() {
+    for (reply, expect) in [
+        (
+            judge_text("Sure, run it."),
+            "unusable judge reply: no JSON object with a verdict",
+        ),
+        (
+            judge_says("run", 0.01, "fine").set_delay(Duration::from_secs(4)),
+            "no verdict within 1 s",
+        ),
+        (
+            ResponseTemplate::new(500).set_body_json(
+                json!({"type": "error", "error": {"type": "api_error", "message": "boom"}}),
+            ),
+            "judge unavailable",
+        ),
+        (
+            ResponseTemplate::new(400).set_body_json(json!({"type": "error",
+                "error": {"type": "invalid_request_error", "message": "model: bad"}})),
+            "judge rejected the request",
+        ),
+    ] {
+        let h = harness_config(
+            &judge_config(
+                "judge",
+                "confirm",
+                "confirm",
+                "alert_after_failures = 2",
+                "",
+            ),
+            vec![
+                light_turn("toolu_1", "kitchen"),
+                light_turn("toolu_2", "hall"),
+                final_turn("Hall light on."),
+            ],
+            Some("turn on the lights"),
+            |home| vec![home],
+        )
+        .await;
+        judge_rule(&h, "home/set_light", reply);
+        let started = std::time::Instant::now();
+        run_command(&h, "rec-judge-3a", "double-click-hold").await;
+        assert!(started.elapsed() < Duration::from_secs(4), "{expect}");
+
+        assert!(h.mcp_calls.lock().unwrap().is_empty(), "{expect}");
+        let job = h.db.get_job(1).await.unwrap().unwrap();
+        assert_eq!(job.status, JobStatus::AwaitingConfirmation, "{expect}");
+        let notes = h.notes.take();
+        assert_eq!(notes.len(), 1, "{expect}: {notes:?}");
+        assert_eq!(notes[0].title, "Ringmaster: approve?");
+        assert!(
+            notes[0].body.contains("No judge verdict (") && notes[0].body.contains(expect),
+            "{expect}: {}",
+            notes[0].body
+        );
+        let j = &audit_of(&h, "judgement").await[0];
+        assert_eq!(j["result"], "unavailable", "{expect}");
+        assert!(j["verdict"].is_null());
+
+        // A second failure in a row raises the operator alert; /healthz
+        // stays healthy.
+        run_command(&h, "rec-judge-3b", "double-click-hold").await;
+        h.notes.take();
+        h.health.beat_worker(now());
+        h.watchdog.check(now()).await;
+        let sent = alerts(&h);
+        assert_eq!(sent.len(), 1, "{expect}: {sent:?}");
+        assert_eq!(sent[0].title, "Ringmaster alert: approval judge failing");
+        assert!(
+            sent[0].body.contains("failed 2 times in a row"),
+            "{}",
+            sent[0].body
+        );
+        assert!(!sent[0].body.contains("lights"), "no transcripts in alerts");
+        assert_eq!(healthz(&h).await.0, StatusCode::OK);
+
+        // Neither job failed: both wait for Rob.
+        assert_ne!(
+            h.db.get_job(1).await.unwrap().unwrap().status,
+            JobStatus::Failed,
+            "{expect}"
+        );
+        assert_ne!(
+            h.db.get_job(2).await.unwrap().unwrap().status,
+            JobStatus::Failed,
+            "{expect}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn deny_ask_and_skipped_calls_are_never_judged() {
+    let h = harness_config(
+        &judge_config("judge", "confirm", "ask", "", ""),
+        vec![
+            multi_tool_turn(&[
+                ("toolu_d", "home__delete_everything", json!({})),
+                ("toolu_u", "home__unlock_door", json!({"door": "back"})),
+                (
+                    "toolu_l",
+                    "home__set_light",
+                    json!({"name": "porch", "on": true}),
+                ),
+            ]),
+            final_turn("Back door unlocked and porch light on."),
+        ],
+        Some("unlock the back door and turn on the porch light"),
+        |home| vec![home],
+    )
+    .await;
+    judge_rule(&h, "home/", judge_says("run", 0.01, "fine"));
+    run_command(&h, "rec-judge-4", "double-click-hold").await;
+
+    assert!(judge_seen(&h).is_empty(), "the judge must not be asked");
+    assert!(h.mcp_calls.lock().unwrap().is_empty());
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let body = &notes[0].body;
+    assert!(
+        body.contains("home/unlock_door {\"door\":\"back\"}\n  Always asks you (policy ask)"),
+        "{body}"
+    );
+    assert!(
+        body.contains(
+            "home/set_light {\"name\":\"porch\",\"on\":true}\n  Not checked: another action here always asks you"
+        ),
+        "{body}"
+    );
+    let results: Vec<String> = audit_of(&h, "judgement")
+        .await
+        .iter()
+        .map(|j| j["result"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(results, ["ask", "skipped"]);
+    send(
+        &h,
+        Request::post(button(&notes[0], true))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    tick(&h).await;
+    assert_eq!(
+        *h.mcp_calls.lock().unwrap(),
+        vec![
+            "unlock_door back".to_string(),
+            "set_light porch true".to_string()
+        ]
+    );
+    assert!(judge_seen(&h).is_empty());
+}
+
+#[tokio::test]
+async fn one_doubtful_call_parks_the_whole_turn() {
+    let h = harness_config(
+        &judge_config("judge", "confirm", "confirm", "", ""),
+        vec![multi_tool_turn(&[
+            (
+                "toolu_l",
+                "home__set_light",
+                json!({"name": "porch", "on": true}),
+            ),
+            ("toolu_u", "home__unlock_door", json!({"door": "front"})),
+        ])],
+        Some("turn on the porch light"),
+        |home| vec![home],
+    )
+    .await;
+    judge_rule(
+        &h,
+        "home/unlock_door",
+        judge_says("ask", 0.95, "Nobody asked to unlock a door."),
+    );
+    judge_rule(
+        &h,
+        "home/set_light",
+        judge_says("run", 0.03, "The porch light."),
+    );
+    run_command(&h, "rec-judge-5", "double-click-hold").await;
+
+    // Each call was judged in its own request...
+    assert_eq!(judge_seen(&h).len(), 2);
+    // ...and the passed one did not run either.
+    assert!(h.mcp_calls.lock().unwrap().is_empty());
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let body = &notes[0].body;
+    assert!(
+        body.contains("Judge passed this (p_mismatch 0.03); asking because of the other actions"),
+        "{body}"
+    );
+    assert!(
+        body.contains("Judge unsure: Nobody asked to unlock a door."),
+        "{body}"
+    );
+    let mut results: Vec<String> = audit_of(&h, "judgement")
+        .await
+        .iter()
+        .map(|j| {
+            format!(
+                "{} {}",
+                j["result"].as_str().unwrap(),
+                j["outcome"].as_str().unwrap()
+            )
+        })
+        .collect();
+    results.sort();
+    assert_eq!(results, ["safe escalated", "uncertain escalated"]);
+    // Deny: nothing runs, and the job ends normally.
+    send(
+        &h,
+        Request::post(button(&notes[0], false))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert!(h.mcp_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn judge_allowed_judges_allow_calls_and_parks_doubtful_ones() {
+    // `home/set_light` is `allow`. With judge_allowed, a doubt parks it.
+    let h = harness_config(
+        &judge_config("judge", "allow", "confirm", "", "judge_allowed = true"),
+        vec![
+            light_turn("toolu_1", "porch"),
+            final_turn("Porch light on."),
+        ],
+        Some("turn on the patio heater"),
+        |home| vec![home],
+    )
+    .await;
+    judge_rule(
+        &h,
+        "home/set_light",
+        judge_says("ask", 0.8, "A light is not the patio heater."),
+    );
+    run_command(&h, "rec-judge-6a", "double-click-hold").await;
+    assert_eq!(judge_seen(&h).len(), 1);
+    assert!(h.mcp_calls.lock().unwrap().is_empty());
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0]
+            .body
+            .contains("home/set_light {\"name\":\"porch\",\"on\":true}\n  Judge unsure: A light is not the patio heater."),
+        "{}",
+        notes[0].body
+    );
+    // Denied: it never runs.
+    send(
+        &h,
+        Request::post(button(&notes[0], false))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    tick(&h).await;
+    assert!(h.mcp_calls.lock().unwrap().is_empty());
+
+    // A clean `run` lets an allow call run as before (no note: the policy
+    // allowed it).
+    let h = harness_config(
+        &judge_config("judge", "allow", "confirm", "", "judge_allowed = true"),
+        vec![
+            light_turn("toolu_1", "porch"),
+            final_turn("Porch light on."),
+        ],
+        Some("turn on the porch light"),
+        |home| vec![home],
+    )
+    .await;
+    judge_rule(
+        &h,
+        "home/set_light",
+        judge_says("run", 0.02, "The porch light."),
+    );
+    run_command(&h, "rec-judge-6b", "double-click-hold").await;
+    assert_eq!(judge_seen(&h).len(), 1);
+    assert_eq!(
+        *h.mcp_calls.lock().unwrap(),
+        vec!["set_light porch true".to_string()]
+    );
+    assert_eq!(h.notes.take().pop().unwrap().body, "Porch light on.");
+
+    // Without judge_allowed (the default), allow calls are never judged.
+    let h = harness_config(
+        &judge_config("judge", "allow", "confirm", "", ""),
+        vec![
+            light_turn("toolu_1", "porch"),
+            final_turn("Porch light on."),
+        ],
+        Some("turn on the patio heater"),
+        |home| vec![home],
+    )
+    .await;
+    judge_rule(&h, "home/set_light", judge_says("ask", 0.9, "no"));
+    run_command(&h, "rec-judge-6c", "double-click-hold").await;
+    assert!(judge_seen(&h).is_empty());
+    assert_eq!(
+        *h.mcp_calls.lock().unwrap(),
+        vec!["set_light porch true".to_string()]
+    );
+    assert!(audit_of(&h, "judgement").await.is_empty());
+}
+
+#[tokio::test]
+async fn shadow_mode_with_the_judge_records_it_and_still_asks() {
+    // No classifier is configured (no base_url): shadow uses the judge.
+    let h = harness_config(
+        &judge_config(
+            "shadow",
+            "confirm",
+            "confirm",
+            "shadow_backend = \"judge\"",
+            "",
+        ),
+        vec![
+            tool_use_turn("toolu_9", "home__unlock_door", json!({"door": "front"})),
+            final_turn("OK, I left it locked."),
+        ],
+        Some("unlock the front door"),
+        |home| vec![home],
+    )
+    .await;
+    judge_rule(
+        &h,
+        "home/unlock_door",
+        judge_says("run", 0.02, "The front door, as asked."),
+    );
+    run_command(&h, "rec-judge-7", "double-click-hold").await;
+
+    assert_eq!(judge_seen(&h).len(), 1);
+    assert!(h.mcp_calls.lock().unwrap().is_empty());
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].title, "Ringmaster: approve?");
+    assert!(
+        notes[0].body.contains(
+            "(shadow) Judge would auto-approve this (p_mismatch 0.02): The front door, as asked."
+        ),
+        "{}",
+        notes[0].body
+    );
+    let j = &audit_of(&h, "judgement").await[0];
+    assert_eq!(
+        (
+            j["result"].as_str(),
+            j["outcome"].as_str(),
+            j["mode"].as_str()
+        ),
+        (Some("safe"), Some("shadow"), Some("shadow"))
+    );
+    send(
+        &h,
+        Request::post(button(&notes[0], false))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    tick(&h).await;
+    assert!(h.mcp_calls.lock().unwrap().is_empty());
+    let cmp = &audit_of(&h, "shadow_comparison").await[0];
+    assert_eq!(cmp["backend"], "judge");
+    assert_eq!(cmp["judge_would_auto_approve"], true);
+    assert_eq!(cmp["result"], "judge_would_have_run_a_denied_action");
+    assert_eq!(cmp["judgements"][0]["verdict"], "run");
+    assert_eq!(h.notes.take().pop().unwrap().body, "OK, I left it locked.");
+}
+
+#[tokio::test]
+async fn profile_can_use_the_judge_while_the_default_stays_manual() {
+    let config = judge_config("manual", "confirm", "confirm", "", "").replace(
+        "tools = [\"home/set_light\"]\nsystem_prompt = \"Capture mode.\"",
+        "tools = [\"home/set_light\"]\nsystem_prompt = \"Capture mode.\"\napproval_mode = \"judge\"",
+    );
+    assert!(config.contains("approval_mode = \"judge\""));
+    let h = harness_config(
+        &config,
+        vec![
+            light_turn("toolu_c", "porch"),
+            final_turn("Porch light on."),
+            light_turn("toolu_m", "hall"),
+        ],
+        Some("porch light on"),
+        |home| vec![home],
+    )
+    .await;
+    judge_rule(
+        &h,
+        "home/set_light",
+        judge_says("run", 0.01, "Porch light."),
+    );
+    run_command(&h, "rec-judge-8a", "single-click-hold").await;
+    assert_eq!(judge_seen(&h).len(), 1);
+    assert_eq!(
+        *h.mcp_calls.lock().unwrap(),
+        vec!["set_light porch true".to_string()]
+    );
+    assert!(
+        h.notes
+            .take()
+            .pop()
+            .unwrap()
+            .body
+            .contains("Auto-approved by the judge")
+    );
+    // The command profile is manual: asked, and the judge is not called.
+    run_command(&h, "rec-judge-8b", "double-click-hold").await;
+    assert_eq!(judge_seen(&h).len(), 1);
+    let notes = h.notes.take();
+    assert!(matches!(notes[0].kind, Kind::Confirm { .. }), "{notes:?}");
+    assert!(!notes[0].body.contains("Judge"), "{}", notes[0].body);
+}
+
+#[tokio::test]
+async fn judge_requests_never_carry_the_code_and_code_calls_are_not_judged() {
+    let config = alarm_config(
+        "",
+        "[approval]\nmode = \"judge\"\n[approval.judge]\nmodel = \"claude-haiku-5-5\"\nrequest_timeout_secs = 1\n",
+    );
+    let a = alarm_harness(
+        &config,
+        vec![
+            multi_tool_turn(&[
+                (
+                    "toolu_d",
+                    "homeassistant__call_action",
+                    json!({"action": "alarm_control_panel.alarm_disarm", "target": {"entity_id": HOUSE}}),
+                ),
+                (
+                    "toolu_a",
+                    "homeassistant__call_action",
+                    json!({"action": "alarm_control_panel.alarm_arm_away",
+                           "target": {"entity_id": "alarm_control_panel.64_104058_shed_only"}}),
+                ),
+            ]),
+            final_turn("House disarmed, shed armed."),
+        ],
+        Some("Disarm the house and arm the shed, authorisation code delta beta five"),
+    )
+    .await;
+    let h = &a.h;
+    judge_rule(
+        h,
+        "alarm_arm_away",
+        judge_says("run", 0.02, "Arms the shed."),
+    );
+    send_command(
+        h,
+        "rec-judge-code",
+        Some("disarm the house and arm the shed authorisation code delta beta 5"),
+    )
+    .await;
+    tick(h).await;
+    assert_eq!(a.ha_calls.lock().unwrap().len(), 2);
+    // Only the `confirm` call was judged; the code call never was, and the
+    // request has the marker, not the code.
+    let seen = judge_seen(h);
+    assert_eq!(seen.len(), 1);
+    let body = seen[0].to_string();
+    assert!(body.contains("alarm_arm_away"), "{body}");
+    assert!(!body.contains("alarm_disarm"), "{body}");
+    assert!(body.contains("[authorisation code accepted]"), "{body}");
+    assert_no_code("judge request", &body);
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].body.contains("Auto-approved by the judge"),
+        "{}",
+        notes[0].body
+    );
+    assert_no_code("notification", &notes[0].body);
+    let by: Vec<String> = audit_of(h, "tool_call")
+        .await
+        .iter()
+        .map(|c| c["approved_by"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(by, ["auth_code", "judge"]);
+    assert_no_code("database", &database_dump(h));
+}
+
+#[tokio::test]
+async fn shadow_judge_with_judge_allowed_records_allow_calls_and_still_runs_them() {
+    let h = harness_config(
+        &judge_config(
+            "shadow",
+            "allow",
+            "confirm",
+            "shadow_backend = \"judge\"",
+            "judge_allowed = true",
+        ),
+        vec![
+            light_turn("toolu_1", "porch"),
+            final_turn("Porch light on."),
+        ],
+        Some("turn on the patio heater"),
+        |home| vec![home],
+    )
+    .await;
+    judge_rule(
+        &h,
+        "home/set_light",
+        judge_says("ask", 0.9, "Not the heater."),
+    );
+    run_command(&h, "rec-judge-9", "double-click-hold").await;
+    // Judged and recorded, but shadow mode changes nothing: it ran.
+    assert_eq!(judge_seen(&h).len(), 1);
+    assert_eq!(
+        *h.mcp_calls.lock().unwrap(),
+        vec!["set_light porch true".to_string()]
+    );
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].body, "Porch light on.");
+    let j = &audit_of(&h, "judgement").await[0];
+    assert_eq!(
+        (j["result"].as_str(), j["outcome"].as_str()),
+        (Some("uncertain"), Some("shadow"))
+    );
 }

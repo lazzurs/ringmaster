@@ -23,7 +23,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{AlertsConfig, Config, WORKER_LOOP_MAX_WAIT_SECS};
+use crate::config::{AlertsConfig, ApprovalBackend, Config, WORKER_LOOP_MAX_WAIT_SECS};
 use crate::db::{Db, DbErrorClass, DbHealth, Lockout, QueueStats, now};
 use crate::notify::{Kind, Notification, Notifier};
 
@@ -52,10 +52,11 @@ pub enum Condition {
     BlockingStuck,
     ClassifierFailing,
     AuthCodeLockout,
+    JudgeFailing,
 }
 
 impl Condition {
-    pub const ALL: [Condition; 9] = [
+    pub const ALL: [Condition; 10] = [
         Condition::DatabaseCorrupt,
         Condition::DatabaseFailing,
         Condition::WorkerStalled,
@@ -65,6 +66,7 @@ impl Condition {
         Condition::BlockingStuck,
         Condition::ClassifierFailing,
         Condition::AuthCodeLockout,
+        Condition::JudgeFailing,
     ];
 
     pub fn key(self) -> &'static str {
@@ -78,6 +80,7 @@ impl Condition {
             Condition::BlockingStuck => "blocking_stuck",
             Condition::ClassifierFailing => "classifier_failing",
             Condition::AuthCodeLockout => "auth_code_lockout",
+            Condition::JudgeFailing => "judge_failing",
         }
     }
 
@@ -92,6 +95,7 @@ impl Condition {
             Condition::BlockingStuck => "blocking work stuck",
             Condition::ClassifierFailing => "approval classifier failing",
             Condition::AuthCodeLockout => "authorisation codes locked out",
+            Condition::JudgeFailing => "approval judge failing",
         }
     }
 }
@@ -190,6 +194,8 @@ pub struct Health {
     /// Approval classifier failures in a row (alert after
     /// `approval.alert_after_failures`).
     classifier: Mutex<ClassifierStatus>,
+    /// The same for the LLM approval judge.
+    judge: Mutex<ClassifierStatus>,
     classifier_alert_after: u32,
     /// The authorisation code lockout in force, as last read from the
     /// database (it is kept there, so a restart does not end it).
@@ -197,7 +203,7 @@ pub struct Health {
     code_window_secs: u64,
 }
 
-/// What the watchdog knows about the approval classifier.
+/// What the watchdog knows about the approval classifier (or judge).
 #[derive(Debug, Default, Clone)]
 struct ClassifierStatus {
     failures: u32,
@@ -227,6 +233,7 @@ impl Health {
             queue: Mutex::default(),
             active: Mutex::default(),
             classifier: Mutex::default(),
+            judge: Mutex::default(),
             classifier_alert_after: config.approval.alert_after_failures.max(1),
             code_lockout: Mutex::default(),
             code_window_secs: config.auth_codes.failure_window_secs,
@@ -240,13 +247,31 @@ impl Health {
 
     /// The approval classifier gave a verdict.
     pub fn classifier_ok(&self) {
-        *lock(&self.classifier) = ClassifierStatus::default();
+        self.approver_ok(ApprovalBackend::Classifier);
     }
 
     /// The approval classifier gave no verdict; `kind` is a fixed word
     /// (`timeout`, `unavailable`, `rejected`, `malformed`).
     pub fn classifier_failed(&self, kind: &'static str, now: i64) {
-        let mut c = lock(&self.classifier);
+        self.approver_failed(ApprovalBackend::Classifier, kind, now);
+    }
+
+    fn approver(&self, b: ApprovalBackend) -> &Mutex<ClassifierStatus> {
+        match b {
+            ApprovalBackend::Classifier => &self.classifier,
+            ApprovalBackend::Judge => &self.judge,
+        }
+    }
+
+    /// The approval classifier or judge gave a verdict.
+    pub fn approver_ok(&self, b: ApprovalBackend) {
+        *lock(self.approver(b)) = ClassifierStatus::default();
+    }
+
+    /// The approval classifier or judge gave no verdict; `kind` is a fixed
+    /// word (`timeout`, `unavailable`, `rejected`, `malformed`, ...).
+    pub fn approver_failed(&self, b: ApprovalBackend, kind: &'static str, now: i64) {
+        let mut c = lock(self.approver(b));
         if c.failures == 0 {
             c.since = now;
         }
@@ -511,6 +536,21 @@ impl Health {
                     ),
                 );
             }
+            let j = lock(&self.judge).clone();
+            if j.failures >= self.classifier_alert_after {
+                out.insert(
+                    Condition::JudgeFailing,
+                    format!(
+                        "The approval judge failed {} times in a row over {} (last: {}). \
+                         Nothing runs without approval: the actions it would have checked are \
+                         sent to you to approve instead. Check approval.judge (provider, model, \
+                         API key).",
+                        j.failures,
+                        human(now - j.since),
+                        j.last
+                    ),
+                );
+            }
         }
 
         if let Some(l) = *lock(&self.code_lockout)
@@ -576,6 +616,7 @@ impl Health {
         }
         gauge!("ringmaster_classifier_failures_in_a_row")
             .set(lock(&self.classifier).failures as f64);
+        gauge!("ringmaster_judge_failures_in_a_row").set(lock(&self.judge).failures as f64);
         let active = self.active_alerts();
         gauge!("ringmaster_alerts_active").set(active.len() as f64);
         for c in Condition::ALL {
@@ -1027,6 +1068,29 @@ mod tests {
         assert!(
             !h.conditions(1300, &db)
                 .contains_key(&Condition::ClassifierFailing)
+        );
+    }
+
+    #[test]
+    fn judge_failures_alert_on_their_own_and_never_on_healthz() {
+        let h = health("[approval]\nalert_after_failures = 2\n");
+        let db = DbHealth::default();
+        h.approver_failed(ApprovalBackend::Judge, "timeout", 1000);
+        h.approver_failed(ApprovalBackend::Judge, "malformed", 1060);
+        let c = h.conditions(1060, &db);
+        let text = &c[&Condition::JudgeFailing];
+        assert!(
+            text.contains("judge failed 2 times in a row over 60 s (last: malformed)"),
+            "{text}"
+        );
+        assert!(!c.contains_key(&Condition::ClassifierFailing));
+        h.beat_worker(1060);
+        h.beat_watchdog(1060);
+        assert!(h.unhealthy(1060, &db).is_empty());
+        h.approver_ok(ApprovalBackend::Judge);
+        assert!(
+            !h.conditions(1060, &db)
+                .contains_key(&Condition::JudgeFailing)
         );
     }
 

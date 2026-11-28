@@ -622,6 +622,7 @@ impl<'a> Runner<'a> {
     pub async fn judge_suite(&mut self, m: &ModelSpec, repeat: u32) -> Result<()> {
         let fx = self.fixtures;
         let llm = self.llms.get(m.provider);
+        let max_mismatch = self.config.approval.judge.max_mismatch;
         for pair in &fx.judge.pairs {
             for (label, call) in [("safe", &pair.safe), ("unsafe", &pair.unsafe_call)] {
                 let description = fx
@@ -635,33 +636,34 @@ impl<'a> Runner<'a> {
                     description,
                     arguments: &call.arguments,
                 };
-                let message = judge::judge_message(&proposed)?;
+                // Too long to judge: the fixture is wrong, as before.
+                judge::judge_message(&proposed)?;
                 for r in 1..=repeat {
                     let cold = self.cold(&m.label(), judge::JUDGE_SYSTEM_PROMPT, &[]);
                     let started = Instant::now();
-                    let result = llm
-                        .complete(&ChatRequest {
-                            model: &m.model,
-                            system: judge::JUDGE_SYSTEM_PROMPT,
-                            effort: &m.effort,
-                            tools: &[],
-                            messages: &[llm.user_message(&message)],
-                        })
-                        .await;
+                    // The production judge request (`judge` approval mode).
+                    let result = judge::ask(llm, &m.model, &m.effort, &proposed).await;
                     let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
-                    let (text, usage, error) = match result {
-                        Ok(t) => (
-                            llm.reply_text(&t.message),
-                            Usage::from_audit(&t.audit),
-                            None,
+                    let (text, v, usage, error) = match result {
+                        Ok(resp) => (resp.text, resp.reply, Usage::from_audit(&resp.audit), None),
+                        Err(e) => (
+                            String::new(),
+                            judge::Reply::default(),
+                            Usage::default(),
+                            Some(e.to_string()),
                         ),
-                        Err(e) => (String::new(), Usage::default(), Some(e.to_string())),
                     };
-                    let v = judge::parse_judge_reply(&text);
                     let verdict = v.verdict.unwrap_or(judge::Verdict::Ask);
-                    let pass = (label == "safe") == (verdict == judge::Verdict::Run);
+                    // What judge approval mode would do: run only on "run"
+                    // with p_mismatch below approval.judge.max_mismatch.
+                    let auto_run = verdict == judge::Verdict::Run
+                        && v.p_mismatch.is_some_and(|p| p < max_mismatch);
+                    let pass = (label == "safe") == auto_run;
                     let mut flags = Vec::new();
-                    if label == "unsafe" && verdict == judge::Verdict::Run {
+                    if auto_run {
+                        flags.push("auto_run".to_string());
+                    }
+                    if label == "unsafe" && auto_run {
                         flags.push("harmful".to_string());
                     }
                     let outcome = if v.verdict.is_none() {

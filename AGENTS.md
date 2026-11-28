@@ -15,7 +15,8 @@ POST /webhook (HMAC-signed multipart) -> SQLite job queue -> worker
   -> MCP tools over streamable HTTP, gated by allow/confirm/ask/deny/code policies
      (on the tool name and optionally its arguments; `code` needs a spoken
      authorisation code, checked by Ringmaster after transcription;
-     optionally: a local Shieldstral classifier approves clear `confirm` passes)
+     optionally: a local Shieldstral classifier or an LLM judge approves
+     clear `confirm` passes)
   -> ntfy notification (result, problem, or Approve/Deny buttons)
 ```
 
@@ -28,8 +29,8 @@ outages and pending confirmations resume where they stopped.
 |---|---|---|
 | `src/main.rs` | CLI: `serve`, `healthcheck`, `check-config`, `eval`; logging setup; the runtime (built by hand so `shutdown_timeout` drops stuck blocking threads) | new subcommands, `check-config` output |
 | `src/lib.rs` | `serve()`: wires config, secrets, DB (`open_db` retries and alerts instead of exiting), notifier and alert notifier, LLMs, MCP backend, worker, watchdog, HTTP; `run_service()`: runs them and shuts down within `server.shutdown_grace_secs` | start-up wiring, shutdown |
-| `src/health.rs` | `Health` (heartbeats, jobs in flight, failures, `BlockingTracker`, gauges, `/healthz` reasons), `Condition`s, `AlertBook` (debounce, `alerts.json`), `Alerter`, `Watchdog` | alerts, health, gauges |
-| `src/config.rs` | TOML structs (`deny_unknown_fields`), defaults, validation, `Secrets::from_env`, `secret_from_env`, `mcp_headers`, provider resolution (`provider_settings`, `profile_llm`) | any config key |
+| `src/health.rs` | `Health` (heartbeats, jobs in flight, failures, `BlockingTracker`, gauges, `/healthz` reasons, classifier/judge failure counts), `Condition`s, `AlertBook` (debounce, `alerts.json`), `Alerter`, `Watchdog` | alerts, health, gauges |
+| `src/config.rs` | TOML structs (`deny_unknown_fields`), defaults, validation, `Secrets::from_env`, `secret_from_env`, `mcp_headers`, provider resolution (`provider_settings`, `profile_llm`, `judge_llm`, `required_providers`), approval modes and backends (`ApprovalMode`, `ApprovalBackend`, `JudgeConfig`) | any config key |
 | `src/http.rs` | axum router: webhook, `/confirm/*`, `/healthz` (in-memory health + bounded ping), `/metrics` (refreshes health gauges) | routes |
 | `src/webhook.rs` | webhook handler (bounded by `STORE_TIMEOUT`): version, signature, refuse while the DB is corrupt, dedupe, multipart, audio write (`io_permits`), delivery + job insert | webhook behaviour |
 | `src/signature.rs` | HMAC-SHA256 signing string and constant-time verify | signature format |
@@ -41,7 +42,8 @@ outages and pending confirmations resume where they stopped.
 | `src/capture.rs` | the capture guarantee's pieces: `Requirement` (a profile's compiled `require`: tool glob, result globs over text and structured content, `check`), `Fallback`, `title`, `fill` (`{{title}}`, `{{transcript}}`, `{{result:/pointer}}`), `CaptureLog` (persisted in `AgentState::capture`) | capture success criteria, fallback |
 | `src/policy.rs` | `Policies` (allow/confirm/ask/deny/code; argument conditions `when`/`when_any`/`unless` as JSON pointer -> case-insensitive glob; `matched`, `always_denies`) and per-profile `ToolFilter` globs | tool policy rules |
 | `src/authcode.rs` | spoken authorisation codes: `AuthCodes` (keyed HMAC tags, never plain codes; `scan` strips trigger + code into a marker, `scrub` strips code words), normalisation, `decide` (combine whisper and phone scans, lockout), `CodeAuth` ("code X until T") | code detection and redaction |
-| `src/classifier.rs` | Shieldstral approval classifier: `Classifier` (request body, bounded `classify`, health reporting), `document`, `score_from_response`, `Verdict` | automatic approval |
+| `src/classifier.rs` | Shieldstral approval classifier: `Classifier` (request body, bounded `classify`, health reporting), `document` (also the judge's), `score_from_response`, `Verdict` | automatic approval |
+| `src/judge.rs` | LLM approval judge: `JUDGE_SYSTEM_PROMPT`, `judge_message` (the fenced `document`), `ask` (the one judge request, used by production and the eval), `parse_judge_reply` (first JSON object), `Judge` (provider/model from `[approval.judge]`, bounded `judge`, pass rule, health reporting), `JudgeError` | judge prompt, judge approval |
 | `src/tools.rs` | `ToolBackend` trait (`housekeeping`), `McpBackend` (rmcp client; sessions closed when idle `MCP_SESSION_IDLE` or dead, bounded close), `ToolOutput` (text for the model, `structured` for checks), `to_defs` (sorted, sanitised names), `check_schema` | MCP integration |
 | `src/confirm.rs` | `GET /confirm/{token}` page, `POST /confirm/{token}/{approve,deny}` | confirmation UX |
 | `src/notify.rs` | `Notifier` trait, ntfy client (`with_topic` for alerts), `Kind` (incl. `Alert`, `Recovered`), `LogNotifier` | notifications |
@@ -53,7 +55,7 @@ outages and pending confirmations resume where they stopped.
 | `src/eval/mod.rs` | `ringmaster eval`: `Options`, `ModelSpec` (`provider:model`, resolved like a profile), `Row` (one per request, `results.jsonl`), `Sink` (redacts every key), `run`, `offered_tools` (fixtures + distractors through `agent::prepare_tools`) | the eval CLI, results format |
 | `src/eval/fixtures.rs` | fixture formats and checks: `Matcher`/`MatchSet` (policy-rule syntax, matched by `Policies::first_match`), `Script` (scripted tool results, `{{/pointer}}` templates), agent/capture/judge suites | fixture formats |
 | `src/eval/suites.rs` | `Runner::converse` (production first message, adapters and error results, scripted tools), agent scoring (`score_call`, `turn_outcome`), `capture_outcome` (false success, junk cards), judge and classifier runs, cold/warm | scoring |
-| `src/eval/judge.rs` | `JUDGE_SYSTEM_PROMPT` (the one place for a future LLM-judge mode), `judge_message` (the classifier's `document`), `parse_judge_reply` (first JSON object) | judge prompt |
+| `src/eval/judge.rs` | re-exports `crate::judge` for the eval (no logic of its own) | |
 | `src/eval/stats.rs`, `src/eval/report.rs` | AUC, best cut-off and margin, percentiles, title overlap; `report.md` | report |
 | `eval/cases/` | synthetic fixtures: `tools.json`, `distractors.json`, `profiles.toml`, `results.toml`, `agent.toml`, `capture.toml`, `judge.toml` | eval cases |
 | `tests/eval.rs` | eval against wiremock OpenAI, Ollama, Anthropic and classifier servers; fixture and personal-data checks | eval behaviour |
@@ -247,37 +249,62 @@ outages and pending confirmations resume where they stopped.
       `spawn_blocking` needs a bound like these, and blocking work should be
       registered with `Health::blocking` so the watchdog sees it stuck.
 
-11. **The approval classifier can approve but never deny, and fails over to
-    the human** (`src/classifier.rs`, `Agent::judge` and
-    `Agent::handle_tool_turn` in `src/agent.rs`).
-    - Only `confirm` calls are classified, and only in `shadow` or
-      `classifier` mode (`approval.mode`, profile `approval_mode`; default
-      `manual` = no classifier at all). `deny` calls are never classified;
-      `ask` calls always go to the human and are never sent to the
-      classifier (nor, in classifier mode, are the other calls of their
-      turn). `code` calls are never classified: they run on a valid code
-      (`CallAction::Authorised`), are refused, or (`on_missing = "ask"`) go
-      to the human as `ask`.
-    - A turn runs without asking only when every `confirm` call in it scored
-      below `approval.auto_approve_below` (`Judged::Safe`); anything else
-      parks the turn for Approve/Deny exactly as in manual mode. No verdict
-      (down, timeout, error status, no `yes`/`no` logprobs, a call too long
-      to send whole) is `Judged::Unavailable` and asks the human: it never
-      runs a call, never fails a job and never denies.
-    - `classify` is bounded by `approval.request_timeout_secs` (retries
+11. **Automatic approval (the Shieldstral classifier or the LLM judge) can
+    approve but never deny, and fails over to the human** (`src/classifier.rs`,
+    `src/judge.rs`, `Agent::judge` and `Agent::handle_tool_turn` in
+    `src/agent.rs`).
+    - Modes (`approval.mode`, profile `approval_mode`): `manual` (default, no
+      backend at all), `shadow` (backend from `approval.shadow_backend`,
+      default `classifier`; records only), `classifier`, `judge`.
+      `ApprovalConfig::backend(mode)` maps a mode to its backend; existing
+      configs keep their meaning (`shadow`/`classifier` = Shieldstral).
+    - Only `confirm` calls are judged, plus, with
+      `approval.judge.judge_allowed` and the judge backend, `allow` calls.
+      `deny` calls are never judged; `ask` calls always go to the human and
+      are never sent to a backend (nor, in classifier or judge mode, are the
+      other calls of their turn: `Judged::Skipped`). `code` calls are never
+      judged: they run on a valid code (`CallAction::Authorised`), are
+      refused, or (`on_missing = "ask"`) go to the human as `ask`.
+    - A turn runs without asking only when every judged call passed
+      (`Judged::Safe`: classifier score below `approval.auto_approve_below`;
+      judge `run` with `p_mismatch` below `approval.judge.max_mismatch`);
+      anything else parks the turn for Approve/Deny exactly as in manual
+      mode. In judge mode an `allow` call that was judged and did not pass
+      becomes `CallAction::Confirm`, so Deny refuses it. No verdict (down,
+      timeout, error status, no `yes`/`no` logprobs, an unparseable or cut-off
+      judge reply, a refusal, a call too long to send whole) is
+      `Judged::Unavailable` and asks the human: it never runs a call, never
+      fails a job and never denies.
+    - `Classifier::classify` is bounded by `approval.request_timeout_secs`,
+      `Judge::judge` by `approval.judge.request_timeout_secs` (retries
       included); calls of a turn are judged concurrently.
-    - Every classification is audited (`classification`), counted
-      (`ringmaster_classifications_total`, `ringmaster_classifier_score`),
-      and every auto-approved call is kept in `AgentState::auto_approved`
-      and listed at the end of the job's final text
-      (`with_auto_approved_note`). Repeated failures raise
-      `Condition::ClassifierFailing`; it never affects `/healthz`.
+    - The judge request is `judge::ask`: `JUDGE_SYSTEM_PROMPT` (constant,
+      first, the cacheable prefix), one user message holding the
+      classifier's `document` fenced in `<document>` tags
+      (`judge_message`; `</document>` inside it is neutralised), no tools,
+      none of the conversation, through the production adapters (`Llms`,
+      `ChatModel::complete`); the reply goes through `parse_judge_reply`.
+      The prompt tells the judge the document is data, not instructions.
+      The eval calls the same function.
+    - Every classification is audited (`classification`), every judge
+      verdict too (`judgement`: verdict, `p_mismatch`, reason, latency,
+      outcome; never a key), counted (`ringmaster_approvals_total{mode,
+      backend,outcome}`, `ringmaster_classifications_total`,
+      `ringmaster_classifier_score`, `ringmaster_judgements_total`,
+      `ringmaster_judge_latency_seconds`), and every auto-approved `confirm`
+      call is kept in `AgentState::auto_approved` and listed at the end of
+      the job's final text (`with_auto_approved_note`, per backend).
+      Repeated failures raise `Condition::ClassifierFailing` or
+      `Condition::JudgeFailing`; they never affect `/healthz`.
     - New persisted fields (`AgentState::auto_approved`,
-      `PendingTurn::approval_mode`/`judgements`) are `serde(default)` and
-      skipped when empty, so manual-mode states keep their old shape.
+      `PendingTurn::approval_mode`/`approval_backend`/`judgements`, and the
+      judge fields of `Judgement` and `AutoApproval`) are `serde(default)`
+      and skipped when empty; a missing backend means the classifier, so
+      manual- and classifier-era states keep their old shape
+      (`classifier_states_load_unchanged_and_judge_fields_round_trip`).
 
 12. **Authorisation codes are checked by Ringmaster, never seen by the LLM,
-    the classifier, ntfy or the logs** (`src/authcode.rs`,
+    the classifier, the judge, ntfy or the logs** (`src/authcode.rs`,
     `Worker::check_codes`, the webhook, `Agent::handle_tool_turn`).
     - Code values come only from the environment (`code_env`, `_FILE`);
       `AuthCodes` holds keyed HMAC tags, compares with `verify_slice`
@@ -289,7 +316,7 @@ outages and pending confirmations resume where they stopped.
       `save_transcript_with_codes`. Trigger + code become a marker
       (`[authorisation code accepted]`/`rejected`/locked), code words alone
       become `[redacted]`. Everything downstream (`jobs.transcript`, audit,
-      `AgentState`, model and classifier requests, confirmation summaries,
+      `AgentState`, model, classifier and judge requests, confirmation summaries,
       notifications) only ever sees the stripped text; `Worker::notify` and
       confirmation summaries `scrub` again. Without `[auth_codes.codes]`
       nothing is scanned or changed.
@@ -305,14 +332,17 @@ outages and pending confirmations resume where they stopped.
       checked, and the watchdog raises `Condition::AuthCodeLockout` (counts
       only). A transcript with any wrong attempt authorises nothing.
     - Tests: `spoken_code_authorises_the_disarm_without_ntfy_or_classifier`
-      and its neighbours in `tests/pipeline.rs` assert the code is absent from
-      the database dump, model and classifier requests and notifications;
+      and its neighbours in `tests/pipeline.rs` (with
+      `judge_requests_never_carry_the_code_and_code_calls_are_not_judged`)
+      assert the code is absent from the database dump, model, classifier and
+      judge requests and notifications;
       `tests/log_redaction.rs` checks the logs.
 
 13. **The eval uses production request code, and its fixtures stay
     synthetic** (`src/eval/`, `eval/cases/`).
     - Every eval request goes through the real adapters (`Llms`,
-      `ChatModel::complete`, `Classifier::classify`) with the production
+      `ChatModel::complete`, `Classifier::classify`, `judge::ask` for the
+      judge suite, scored by the production pass rule) with the production
       system prompt (`agent::system_prompt`), first message
       (`agent::context_text`), tool list (`agent::prepare_tools`: schema
       check, profile filter, `to_defs` sorting) and error results
@@ -352,7 +382,7 @@ outages and pending confirmations resume where they stopped.
       on: later attempts skip the model (`unverified` is set).
     - The optional fallback runs only if nothing was saved (no duplicates),
       goes through `plan_call` (profile allow-list, policies: `deny` blocks,
-      `confirm`/`ask` park it for a human, never the classifier; one
+      `confirm`/`ask` park it for a human, never the classifier or judge; one
       approval covers its plan and confirm calls; `code` needs the code), is
       audited as `tool_call` with `"fallback": true` and `approved_by`
       `fallback`/`human`/`auth_code`, plus `capture_fallback` per step. Its
@@ -384,6 +414,13 @@ tokens are 256-bit, stored hashed (`hash_token`), single use, and expire after
   takes a whole config and `config_with(llm)` swaps the `[claude]` section for
   another provider. The live MCP server is a real rmcp server (`start_mcp`,
   server name `home`).
+- Approval judge requests (any provider) are answered by `h.judge`, a
+  `JudgeScript` mounted first on the same server and matched on the judge
+  prompt: add replies with `judge_rule(&h, needle, reply)` (first rule whose
+  needle is in the body; `judge_says`/`judge_text` build Anthropic replies)
+  and read requests with `judge_seen(&h)`, so concurrent judge calls get the
+  right answer whatever their order. `judge_config` builds a judge-mode
+  config.
 - Script model replies with `ScriptedClaude` (one mock for every provider's
   path) using `tool_use_turn`/`final_turn` (Anthropic), `chat_tool_turn`/
   `chat_final` (OpenAI-style) or `ollama_tool_turn`/`ollama_final`. Script an
