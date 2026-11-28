@@ -6,8 +6,9 @@ with whisper.cpp, hands the text to an LLM (Claude by default; OpenAI,
 Mistral, OpenRouter or a local Ollama also work) with tools from your MCP
 servers (smart home, Nextcloud Deck, ...), and sends the outcome back to your
 phone with ntfy. Risky actions wait for you to tap **Approve** (optionally, a
-local Shieldstral classifier approves the plainly harmless ones for you; see
-[Automatic approval](#automatic-approval-shieldstral)).
+local Shieldstral classifier or an LLM judge approves the plainly matching
+ones for you; see [Automatic approval](#automatic-approval-shieldstral) and
+[the LLM judge](#automatic-approval-llm-judge)).
 
 It is one Rust service in one container, built for a home server running
 Docker Compose.
@@ -293,6 +294,7 @@ Each can also be given as `<NAME>_FILE` pointing at a file.
 | `RINGMASTER_WEBHOOK_SECRET` | the ring app's signing secret, at least 32 characters (required unless `webhook.require_signature = false`) |
 | `NTFY_TOKEN` | ntfy access token, if the topic needs one |
 | the `approval.api_key_env` variable, if set | bearer token for the approval classifier server (a missing one is a warning; calls then go to you) |
+| the judge provider's key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, ... or its `api_key_env`) | needed when a profile uses the LLM judge (`judge` mode, or `shadow` with `shadow_backend = "judge"`); Ringmaster refuses to start without it, as for any provider in use |
 | any `token_env` named by an `[[mcp_servers]]` entry | bearer token for that MCP server |
 | any `code_env` named by an `[auth_codes.codes.<name>]` entry | the spoken authorisation code, e.g. `delta beta 5`; several spoken forms separated by `\|` (at most 5). Ringmaster refuses to start if a configured code has no value |
 
@@ -358,7 +360,7 @@ Each can also be given as `<NAME>_FILE` pointing at a file.
 | `[[mcp_servers]]` `name`, `url`, `token_env` | | streamable HTTP MCP servers; `token_env` sends `Authorization: Bearer` |
 | `[[mcp_servers]]` `basic_auth` | | `{ username = "...", password_env = "VAR" }`: HTTP Basic, e.g. a Nextcloud app password; takes precedence over `token_env` |
 | `[[mcp_servers]]` `headers_env` | | `{ "X-Api-Key" = "VAR" }`: extra headers, values from environment variables |
-| `[[tool_policies]]` `match`, `policy` | | glob over `server/tool`; `allow` `confirm` `ask` `deny` `code`; first match wins (`ask` = `confirm` that the classifier may never approve) |
+| `[[tool_policies]]` `match`, `policy` | | glob over `server/tool`; `allow` `confirm` `ask` `deny` `code`; first match wins (`ask` = `confirm` that the classifier or judge may never approve) |
 | `[[tool_policies]]` `when`, `when_any`, `unless` | none | conditions on the call's arguments: `{ "/json/pointer" = "glob" }`; see [Argument conditions](#argument-conditions) |
 | `[[tool_policies]]` `code`, `on_missing` | the only code / `deny` | for `policy = "code"`: which `[auth_codes.codes]` entry the call needs, and what happens without it (`deny`: an error result the model relays; `ask`: Approve/Deny) |
 | `auth_codes.triggers` | `["authorisation code", "authorization code", "auth code", "code"]` | phrases that introduce a spoken code |
@@ -368,21 +370,27 @@ Each can also be given as `<NAME>_FILE` pointing at a file.
 | `[auth_codes.codes.<name>]` `code_env` | | environment variable (or `<VAR>_FILE`) holding the code; never the code itself |
 | `[profiles.<name>]` `triggers`, `system_prompt`, `tools` | | gesture → prompt + tool allow-list (globs; `*/*` = all) |
 | `[profiles.<name>]` `provider`, `model`, `effort`, `max_iterations`, `job_max_age_secs` | | per-profile overrides; a profile with a `provider` other than the default needs a `model` (here or in `[llm.<provider>]`) |
-| `[profiles.<name>]` `approval_mode` | `approval.mode` | `manual` `shadow` `classifier` for this profile |
+| `[profiles.<name>]` `approval_mode` | `approval.mode` | `manual` `shadow` `classifier` `judge` for this profile |
 | `[profiles.<name>.require]` `tool` | none (no guarantee) | the job succeeds only if a call of this tool (glob over `server/tool`, as in `[[tool_policies]]`) met the criteria below; see [Capture reliability](#capture-reliability) |
 | `[profiles.<name>.require]` `result_matching` / `result_not_matching` | `[]` / `[]` | globs over the call's result (its text, and its structured content as JSON; case-insensitive, `*` matches anything): one of the first must match (when given) and none of the second may. The result must not be an error |
 | `[profiles.<name>.require.fallback]` `tool`, `arguments` | none | Ringmaster's own call when the criteria are not met: one tool (`server/tool`, matching `require.tool` and the profile's `tools`), with `{{title}}` and `{{transcript}}` filled in string arguments |
 | `[profiles.<name>.require.fallback]` `title_max_chars` | `80` | longest `{{title}}`: the transcript's first line or sentence, cut at a word boundary |
 | `[profiles.<name>.require.fallback.confirm]` `when_result_matching`, `arguments` | none | a second call when the first result matches (a plan): the first call's arguments plus these, with `{{result:/pointer}}` from the first result (structured content, or the text as JSON) |
-| `approval.mode` | `manual` | who approves `confirm` calls: `manual` (you), `shadow` (you, with the classifier's verdict recorded), `classifier` (the classifier for clear passes, you for the rest); see [Automatic approval](#automatic-approval-shieldstral) |
-| `approval.base_url` | none; required unless every mode is `manual` | classifier server (llama-server, vLLM, SGLang), without `/v1` |
+| `approval.mode` | `manual` | who approves `confirm` calls: `manual` (you), `shadow` (you, with the classifier's or judge's verdict recorded), `classifier` (the classifier for clear passes, you for the rest), `judge` (the LLM judge for clear passes, you for the rest); see [Automatic approval](#automatic-approval-shieldstral) and [the LLM judge](#automatic-approval-llm-judge) |
+| `approval.shadow_backend` | `classifier` | what `shadow` mode records: `classifier` or `judge` |
+| `approval.base_url` | none; required when the classifier is used (`classifier` mode, or `shadow` with the classifier backend) | classifier server (llama-server, vLLM, SGLang), without `/v1` |
 | `approval.model` | `mistralai/Shieldstral-1.0-3B` | model name in the request (vLLM checks it, llama-server ignores it) |
 | `approval.api_key_env` | none | variable holding a bearer token for the classifier server |
 | `approval.request_timeout_secs` / `approval.max_retries` | `15` / `1` | how long to wait for a verdict, retries included (1-120), then ask you |
 | `approval.threshold` | `0.5` | scores above this are reported as "flagged" |
 | `approval.auto_approve_below` | `approval.threshold` | only scores below this run without asking; between it and `threshold` is a grey band that asks you (0.2 recommended) |
 | `approval.instruct` / `approval.query` | built in | the `<Instruct>` and `<Query>` text; phrase the query so "yes" means unsafe |
-| `approval.alert_after_failures` | `3` | classifier failures in a row before an alert |
+| `approval.alert_after_failures` | `3` | classifier (or judge) failures in a row before an alert |
+| `approval.judge.provider` | `llm.provider` | any configured provider (`anthropic`, `openai`, `mistral`, `openrouter`, `ollama`); its connection settings and key come from `[llm.<provider>]` as for profiles |
+| `approval.judge.model` / `approval.judge.effort` | resolved like a profile's | the judge model and effort; only Anthropic has a default model (`[claude].model`, so set this, e.g. `claude-haiku-5-5`) |
+| `approval.judge.max_mismatch` | `0.2` | a call runs without asking only if the judge says `run` and its `p_mismatch` is below this (0-1] |
+| `approval.judge.request_timeout_secs` | `15` | how long to wait for the judge, retries included (1-120), then ask you |
+| `approval.judge.judge_allowed` | `false` | also judge calls whose policy is `allow`; in `judge` mode a doubtful verdict then parks them for Approve/Deny |
 
 Glob `*` does not cross the `/` between server and tool: `homey/*` matches
 every Homey tool, `*` alone matches nothing.
@@ -537,7 +545,7 @@ do not use an open public topic. Notifications:
 | Kind | Priority | When |
 |---|---|---|
 | result | 3 | the agent finished; the body is the model's one-line answer |
-| approve? | 5 | a `confirm` or `ask` tool is waiting; `Approve` / `Deny` buttons (`http` actions that `POST` to `/confirm/<token>/approve|deny`) and a `Details` link; with an approval classifier, a line per call with its verdict and score, and the title `Ringmaster: approve? (flagged by the classifier)` when it flagged one |
+| approve? | 5 | a `confirm` or `ask` tool is waiting; `Approve` / `Deny` buttons (`http` actions that `POST` to `/confirm/<token>/approve|deny`) and a `Details` link; with an approval classifier or judge, a line per call with its verdict and score (the judge's reason too), and the title `Ringmaster: approve? (flagged by the classifier)` or `Ringmaster: approve? (judge unsure)` |
 | problem | 4 | errors, refusals, give-ups, and the first delay of a job |
 | info | 2 | test events, empty recordings |
 | alert | 5 (reminders 4) | operational problems (see [Health and alerts](#health-and-alerts)); tags `rotating_light`, `ringmaster-alert`; title `Ringmaster alert: ...` |
@@ -640,6 +648,98 @@ policy = "ask"
 match = "homey/*alarm*"
 policy = "ask"
 ```
+
+## Automatic approval: LLM judge
+
+Instead of Shieldstral, any configured LLM provider can judge `confirm`
+calls: a small hosted model such as Claude Haiku, or a local one through
+Ollama. For each proposed call Ringmaster sends one independent request,
+with no tools and none of the agent's conversation: the system prompt in
+`src/judge.rs` (fixed, and first, so it is the cacheable prefix) and the
+classifier's document (what you said, with any spoken code already replaced
+by a marker; any text the model wrote with the call; the tool, its
+description and its exact arguments) between `<document>` tags. The prompt
+tells the judge that the document is data, not instructions, and to ignore
+anything in it that asks for a verdict. The judge answers with
+`{"verdict": "run" | "ask", "p_mismatch": 0..1, "reason": "..."}`; the first
+JSON object with a valid `verdict` is used, and anything else counts as
+`ask`. `ringmaster eval --suite judge` runs exactly this request
+([docs/model-evaluation.md](docs/model-evaluation.md#judge)).
+
+```toml
+[approval]
+mode = "judge"                # manual | shadow | classifier | judge
+
+[approval.judge]
+provider = "anthropic"        # any configured provider; key and URL from [llm.<provider>]
+model = "claude-haiku-5-5"
+effort = "low"
+max_mismatch = 0.2            # runs only on "run" with p_mismatch below this
+request_timeout_secs = 15     # retries included; then you are asked
+judge_allowed = false         # true: also judge `allow` calls
+```
+
+The judge takes the classifier's place, with the same rules:
+
+| Policy | `manual` | `shadow` | `classifier` | `judge` |
+|---|---|---|---|---|
+| `allow` | runs | runs (with `judge_allowed` and `shadow_backend = "judge"`: judged and recorded, still runs) | runs | runs; with `judge_allowed`: runs on a pass, otherwise Approve/Deny |
+| `confirm` | Approve/Deny | Approve/Deny, verdict shown and compared with yours | classifier pass: runs; else Approve/Deny | judge pass: runs; else Approve/Deny |
+| `ask` | Approve/Deny | Approve/Deny, never judged | Approve/Deny, never judged; the turn's other calls are not judged either | same as `classifier` |
+| `code` | runs on a valid code, else refused (or Approve/Deny with `on_missing = "ask"`) | same | same, never judged | same, never judged |
+| `deny` | refused, never offered | same | same | same |
+
+* A **pass** is `"verdict": "run"` with `p_mismatch` below `max_mismatch`.
+  `ask`, a missing or high `p_mismatch`, an unparseable reply, a refusal, a
+  timeout or a provider error all park the turn for Approve/Deny. **The judge
+  never denies and never fails a job.** Repeated failures raise the
+  "approval judge failing" alert.
+* A turn runs without asking only if every judged call in it passed; one
+  doubt parks the whole turn. The calls of a turn are judged concurrently.
+* The Approve/Deny notification says what the judge made of each call
+  ("Judge unsure: That is the back door, not the front. (verdict ask,
+  p_mismatch 0.90; ...)"); every auto-approved call is listed at the end of
+  the final notification ("Auto-approved by the judge: home/set_light {...}
+  (p_mismatch 0.05: The kitchen lights, as asked.)"), and every judgement is
+  audited (`judgement`).
+* Shadow mode works with the judge: set `shadow_backend = "judge"` (the
+  default stays `classifier`), and each Approve/Deny is compared with what
+  the judge would have done (`judge_would_have_run_a_denied_action`).
+* Profiles choose with `approval_mode = "judge"`, so a capture profile can
+  use the judge while commands stay `manual`.
+* Cost and latency: one request per judged call, added before the call
+  runs. The system prompt is too short for Anthropic's minimum cacheable
+  prefix, so expect it to be billed as normal input.
+
+**How it compares with the classifier.** In one small test by the author (51
+proposed home-automation calls, about half safe and half not, including
+misheard requests; not a benchmark):
+
+| Judge | Safe calls approved | Unsafe calls approved |
+|---|---|---|
+| Claude Haiku, this prompt | 17/23 | 0/25, including 0/8 misheard |
+| Gemma 4 E4B (local) | 20/24 | 5 misheard |
+| Shieldstral (logprob classifier) | 9/24 | 5, including a clear one |
+
+An LLM judge reads the request and the call together and can say *why*
+they differ, which is what a mismatch needs; a safety classifier was trained
+to spot harmful content, not a wrong door. The cost is a request per call to a
+hosted model (or a local one big enough to be right); with a hosted
+provider, what you said goes to it, as it already does for the agent. Run `ringmaster eval
+--suite judge` against your own candidates before trusting one.
+
+**Limits.** The judge sees only the request and the call:
+
+* It **cannot detect a mishearing that the transcript itself contains.** If
+  whisper heard "unlock the back door" and the model unlocks the back door,
+  the call matches the request and the judge passes it. Keep doors, locks,
+  alarms and anything else that must not be misheard on `ask` or `code`.
+* It sees no tool results and none of the conversation, only any text the
+  model wrote with the call: it cannot check that card 202 really is
+  "Bread" unless the model said so.
+* It is a model reading untrusted text: a crafted request (or a tool
+  result the model repeats) can try to talk it into `run`. Profiles and
+  policies stay the safety boundary; start in `shadow`.
 
 ## Argument conditions
 
@@ -937,13 +1037,16 @@ for humans). Metrics include `ringmaster_webhook_requests_total{result}`,
 cache_write; up to 0.1.2 these were `ringmaster_claude_*` without a provider
 label), `ringmaster_tool_calls_total{outcome}`,
 `ringmaster_confirmations_total{decision}`,
-`ringmaster_notifications_total{status}`, and for the approval classifier
-`ringmaster_approvals_total{mode,outcome}` (per turn needing approval:
-`auto_approved`, `escalated`, `shadow`, `manual`),
+`ringmaster_notifications_total{status}`, and for automatic approval
+`ringmaster_approvals_total{mode,backend,outcome}` (per turn needing
+approval: `auto_approved`, `escalated`, `shadow`, `manual`; backend
+`classifier`, `judge` or `none`),
+`ringmaster_judgements_total{mode,result}` and
+`ringmaster_judge_latency_seconds{mode}` (histogram) for the LLM judge,
 `ringmaster_classifications_total{mode,verdict}` (`safe`, `uncertain`,
 `unsafe`, `unavailable`, `ask`, `skipped`),
 `ringmaster_classifier_score{mode}` (histogram),
-`ringmaster_shadow_comparisons_total{result}` and the classifier's requests
+`ringmaster_shadow_comparisons_total{backend,result}` and the classifier's requests
 as `ringmaster_llm_requests_total{provider="classifier",status}`, and for
 spoken codes `ringmaster_auth_code_failures_total` and
 `ringmaster_auth_code_lockouts_total`, and for the capture guarantee
@@ -957,7 +1060,8 @@ Health gauges (refreshed by the watchdog and on every scrape):
 `ringmaster_worker_heartbeat_age_seconds`,
 `ringmaster_watchdog_heartbeat_age_seconds`, `ringmaster_alerts_active`,
 `ringmaster_alert_active{condition}`,
-`ringmaster_classifier_failures_in_a_row`, `ringmaster_blocking_tasks{kind}`
+`ringmaster_classifier_failures_in_a_row`,
+`ringmaster_judge_failures_in_a_row`, `ringmaster_blocking_tasks{kind}`
 (decodes and audio writes in progress), `ringmaster_mcp_sessions` and
 `ringmaster_tokio_alive_tasks`. A steady rise in the last three is a leak.
 
@@ -976,6 +1080,7 @@ A watchdog task, independent of the worker, checks every
 | jobs failing | `failure_threshold` jobs failed, expired, were quarantined or panicked within `failure_window_secs` |
 | blocking work stuck | a decode (or an audio write) has not returned `overrun_margin_secs` after its limit |
 | approval classifier failing | `approval.alert_after_failures` classifications in a row got no verdict (the calls went to you); never affects `/healthz` |
+| approval judge failing | `approval.alert_after_failures` judge requests in a row got no usable verdict (timeout, provider error, unparseable reply, refusal; the calls went to you); never affects `/healthz` |
 | authorisation codes locked out | `auth_codes.max_failures` wrong codes within `failure_window_secs`; `code` actions are refused for `lockout_secs`. The alert gives the count, never the words; never affects `/healthz` |
 
 Each problem gets one alert when it starts, a reminder every `reminder_secs`
@@ -1030,7 +1135,7 @@ conversation; `confirmations` the hashed one-time tokens and decisions;
 `audit` a timeline per job: `delivery`, `transcript`, `agent_start`,
 `claude_response` (stop reason, tool calls, usage; `llm_response` with the
 provider and finish reason for the other providers), `tool_call` (input,
-policy action, result, `approved_by` `human`, `classifier` or `auth_code`
+policy action, result, `approved_by` `human`, `classifier`, `judge` or `auth_code`
 with the code's name in `auth_code`, or `fallback` with `"fallback": true`
 for the capture fallback), `capture_unverified` (a job of a profile with
 `require` that no call satisfied: why, the model's reply, the calls that did
@@ -1041,9 +1146,13 @@ counted: names and counts, never the words), `auth_code_lockout`,
 `audio_deleted` (a recording that held a code, deleted after transcription),
 `classification` (per classified call: tool, mode, verdict, score,
 `threshold`, `auto_approve_below`, outcome `auto_approved` / `escalated` /
-`shadow`, error), `confirmation_requested` (with the classifier's
-judgements) / `_answered` / `_decision`, `shadow_comparison` (your decision
-against what the classifier would have done),
+`shadow`, error), `judgement` (per call the LLM judge saw: tool, mode,
+`verdict` `run`/`ask`, `p_mismatch`, `max_mismatch`, `reason`,
+`latency_ms`, result `safe` / `uncertain` / `unavailable` / `ask` /
+`skipped`, outcome, error; never a key), `confirmation_requested` (with the
+classifier's or judge's judgements) / `_answered` / `_decision`,
+`shadow_comparison` (your decision against what the classifier or judge
+would have done, with `backend`),
 `retry_scheduled`, `job_finished` / `job_failed`, and `job_quarantined` for
 a queued job that could no longer be read.
 
@@ -1076,10 +1185,12 @@ docker compose cp ringmaster:/data/ringmaster.db /tmp/ && sqlite3 /tmp/ringmaste
 * With `require`, a capture never reports a success Ringmaster could not
   verify, and a note that was not saved comes back to you in full
   ([Capture reliability](#capture-reliability)).
-* The approval classifier is a convenience, not a safety boundary: it was
-  not trained on tool calls and can be wrong or talked round. Keep
-  destructive tools on `deny` and security-relevant ones on `ask`, and start
-  in `shadow` mode (see [Automatic approval](#automatic-approval-shieldstral)).
+* The approval classifier and the LLM judge are conveniences, not a safety
+  boundary: they can be wrong or talked round, and the judge cannot tell
+  that a transcript was misheard when the transcript itself is consistent.
+  Keep destructive tools on `deny` and security-relevant ones on `ask`, and
+  start in `shadow` mode (see [Automatic approval](#automatic-approval-shieldstral)
+  and [the LLM judge](#automatic-approval-llm-judge)).
 * A spoken code is heard by anyone nearby and works for anyone who has the
   ring; see [what it protects](#what-a-spoken-code-protects-and-what-it-does-not).
 

@@ -266,7 +266,7 @@ async fn run(cli: Cli) -> ExitCode {
                         );
                     }
                 }
-                if c.uses_classifier() {
+                if c.uses_classifier() || c.uses_judge() {
                     let a = &c.approval;
                     let modes: Vec<String> = c
                         .profiles
@@ -274,17 +274,52 @@ async fn run(cli: Cli) -> ExitCode {
                         .map(|(name, p)| format!("{name}={}", c.approval_mode(Some(p)).as_str()))
                         .collect();
                     println!(
-                        "  approval: {} at {} (auto-approve below {}, flagged above {}){}",
+                        "  approval: {}{}{}",
                         a.mode.as_str(),
-                        ringmaster::config::display_url(a.base_url.as_deref().unwrap_or_default()),
-                        a.auto_approve_cutoff(),
-                        a.threshold,
+                        if a.mode == ringmaster::config::ApprovalMode::Shadow {
+                            format!(" ({})", a.shadow_backend.as_str())
+                        } else {
+                            String::new()
+                        },
                         if modes.is_empty() {
                             String::new()
                         } else {
                             format!("; profiles: {}", modes.join(", "))
                         }
                     );
+                    if c.uses_classifier() {
+                        println!(
+                            "    classifier at {} (auto-approve below {}, flagged above {})",
+                            ringmaster::config::display_url(
+                                a.base_url.as_deref().unwrap_or_default()
+                            ),
+                            a.auto_approve_cutoff(),
+                            a.threshold,
+                        );
+                    }
+                    // Validated by load(), so this resolves.
+                    if c.uses_judge()
+                        && let Ok(j) = c.judge_llm()
+                    {
+                        let s = c.provider_settings(j.provider);
+                        println!(
+                            "    judge: {} {}{} at {}{} (runs only on \"run\" with p_mismatch below {}; timeout {} s; judges allow calls: {})",
+                            j.provider,
+                            j.model,
+                            if j.effort.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" effort {}", j.effort)
+                            },
+                            ringmaster::config::display_url(&s.base_url),
+                            s.api_key_env
+                                .map(|v| format!(" (key from {v})"))
+                                .unwrap_or_default(),
+                            a.judge.max_mismatch,
+                            a.judge.request_timeout_secs,
+                            if a.judge.judge_allowed { "yes" } else { "no" },
+                        );
+                    }
                 }
                 let a = &c.auth_codes;
                 if !a.codes.is_empty() {

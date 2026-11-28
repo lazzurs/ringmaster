@@ -503,6 +503,10 @@ pub enum ApprovalMode {
     /// `confirm` calls the classifier judges safe run without asking;
     /// everything else (flagged, uncertain, classifier down) asks you.
     Classifier,
+    /// `confirm` calls an LLM judge (`[approval.judge]`) passes run without
+    /// asking; everything else (ask, unsure, no usable reply, judge down)
+    /// asks you.
+    Judge,
 }
 
 impl ApprovalMode {
@@ -511,6 +515,65 @@ impl ApprovalMode {
             ApprovalMode::Manual => "manual",
             ApprovalMode::Shadow => "shadow",
             ApprovalMode::Classifier => "classifier",
+            ApprovalMode::Judge => "judge",
+        }
+    }
+}
+
+/// What gives the automatic verdict: the Shieldstral classifier or an LLM
+/// judge. `approval.shadow_backend` picks the one shadow mode records.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalBackend {
+    #[default]
+    Classifier,
+    Judge,
+}
+
+impl ApprovalBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApprovalBackend::Classifier => "classifier",
+            ApprovalBackend::Judge => "judge",
+        }
+    }
+}
+
+/// `[approval.judge]`: an LLM, through any configured provider, asked
+/// whether each proposed call matches the request (`src/judge.rs`). Like
+/// the classifier it can approve but never deny.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct JudgeConfig {
+    /// Default: `llm.provider`.
+    pub provider: Option<Provider>,
+    /// Resolved like a profile's: this, then `[llm.<provider>].model`,
+    /// `[llm].model` (default provider), `[claude].model` (Anthropic).
+    pub model: Option<String>,
+    /// Resolved like a profile's.
+    pub effort: Option<String>,
+    /// A call runs only if the judge says `run` and its `p_mismatch` is
+    /// below this.
+    pub max_mismatch: f64,
+    /// How long to wait for a verdict, retries included, before asking a
+    /// human instead.
+    pub request_timeout_secs: u64,
+    /// Also judge calls whose policy is `allow` (in judge mode a doubtful
+    /// verdict then parks them for Approve/Deny).
+    pub judge_allowed: bool,
+}
+
+impl Default for JudgeConfig {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            model: None,
+            effort: None,
+            max_mismatch: 0.2,
+            request_timeout_secs: 15,
+            judge_allowed: false,
         }
     }
 }
@@ -566,8 +629,13 @@ pub struct ApprovalConfig {
     pub instruct: Option<String>,
     /// Replaces [`DEFAULT_APPROVAL_QUERY`]. Phrase it so "yes" means unsafe.
     pub query: Option<String>,
-    /// Alert after this many classifier failures in a row.
+    /// Alert after this many classifier (or judge) failures in a row.
     pub alert_after_failures: u32,
+    /// What `shadow` mode records: `classifier` (default) or `judge`.
+    pub shadow_backend: ApprovalBackend,
+    /// The LLM judge, for `judge` mode (and shadow with `shadow_backend =
+    /// "judge"`).
+    pub judge: JudgeConfig,
 }
 
 impl Default for ApprovalConfig {
@@ -584,6 +652,8 @@ impl Default for ApprovalConfig {
             instruct: None,
             query: None,
             alert_after_failures: 3,
+            shadow_backend: ApprovalBackend::Classifier,
+            judge: JudgeConfig::default(),
         }
     }
 }
@@ -602,6 +672,16 @@ impl ApprovalConfig {
 
     pub fn query(&self) -> &str {
         self.query.as_deref().unwrap_or(DEFAULT_APPROVAL_QUERY)
+    }
+
+    /// What gives the verdict in `mode` (`None`: manual, nothing does).
+    pub fn backend(&self, mode: ApprovalMode) -> Option<ApprovalBackend> {
+        match mode {
+            ApprovalMode::Manual => None,
+            ApprovalMode::Shadow => Some(self.shadow_backend),
+            ApprovalMode::Classifier => Some(ApprovalBackend::Classifier),
+            ApprovalMode::Judge => Some(ApprovalBackend::Judge),
+        }
     }
 }
 
@@ -1062,7 +1142,7 @@ pub fn display_url(raw: &str) -> String {
 impl Secrets {
     pub fn from_env(config: &Config) -> Result<Self> {
         let (mcp_headers, mut warnings) = mcp_headers(&config.mcp_servers, secret_from_env);
-        let used = config.used_providers();
+        let used = config.required_providers();
         let mut llm_keys = BTreeMap::new();
         for p in Provider::ALL {
             let Some(var) = config.provider_settings(p).api_key_env else {
@@ -1248,17 +1328,79 @@ impl Config {
             .unwrap_or(self.approval.mode)
     }
 
+    fn uses_backend(&self, b: ApprovalBackend) -> bool {
+        std::iter::once(self.approval.mode)
+            .chain(self.profiles.values().map(|p| self.approval_mode(Some(p))))
+            .any(|m| self.approval.backend(m) == Some(b))
+    }
+
     /// Whether any profile (or the default) asks the classifier.
     pub fn uses_classifier(&self) -> bool {
-        self.approval.mode != ApprovalMode::Manual
-            || self
-                .profiles
-                .values()
-                .any(|p| self.approval_mode(Some(p)) != ApprovalMode::Manual)
+        self.uses_backend(ApprovalBackend::Classifier)
+    }
+
+    /// Whether any profile (or the default) asks the LLM judge.
+    pub fn uses_judge(&self) -> bool {
+        self.uses_backend(ApprovalBackend::Judge)
+    }
+
+    /// Provider, model and effort of the LLM judge, resolved like a
+    /// profile's.
+    pub fn judge_llm(&self) -> Result<LlmChoice> {
+        let j = &self.approval.judge;
+        let as_profile = ProfileConfig {
+            triggers: Vec::new(),
+            system_prompt: String::new(),
+            tools: Vec::new(),
+            provider: j.provider,
+            model: j.model.clone(),
+            effort: j.effort.clone(),
+            max_iterations: None,
+            job_max_age_secs: None,
+            approval_mode: None,
+            require: None,
+        };
+        self.profile_llm(Some(&as_profile))
+            .context("approval.judge")
+    }
+
+    /// Providers that need their key at start-up: those jobs start with,
+    /// plus the judge's when a profile uses it.
+    pub fn required_providers(&self) -> std::collections::BTreeSet<Provider> {
+        let mut used = self.used_providers();
+        if self.uses_judge()
+            && let Ok(c) = self.judge_llm()
+        {
+            used.insert(c.provider);
+        }
+        used
     }
 
     fn validate_approval(&self) -> Result<()> {
         let a = &self.approval;
+        let j = &a.judge;
+        if !(j.max_mismatch > 0.0 && j.max_mismatch <= 1.0) {
+            bail!("approval.judge.max_mismatch must be above 0 and at most 1");
+        }
+        if !(1..=MAX_APPROVAL_TIMEOUT_SECS).contains(&j.request_timeout_secs) {
+            bail!(
+                "approval.judge.request_timeout_secs must be between 1 and {MAX_APPROVAL_TIMEOUT_SECS}"
+            );
+        }
+        if j.model.as_deref().is_some_and(|m| m.trim().is_empty()) {
+            bail!("approval.judge.model must not be empty (leave it out for the default)");
+        }
+        if self.uses_judge() {
+            let c = self.judge_llm()?;
+            if !c.effort.is_empty() && !c.provider.efforts().contains(&c.effort.as_str()) {
+                bail!(
+                    "approval.judge: unknown effort {:?} for {} ({})",
+                    c.effort,
+                    c.provider,
+                    c.provider.efforts().join("|")
+                );
+            }
+        }
         if self.uses_classifier() {
             let Some(u) = &a.base_url else {
                 bail!("approval.base_url is required for shadow or classifier approval");
@@ -1561,8 +1703,9 @@ impl Config {
         {
             bail!("{ENV_WEBHOOK_SECRET} must be at least 32 characters");
         }
-        // Only providers that a profile (or the default) uses need a key.
-        for p in self.used_providers() {
+        // Only providers that a profile (or the default, or the approval
+        // judge) uses need a key.
+        for p in self.required_providers() {
             let settings = self.provider_settings(p);
             if p.needs_key() && !secrets.llm_keys.contains_key(&p) {
                 bail!(
@@ -2063,6 +2206,75 @@ basic_auth = { username = "x", password_env = "UNSET" }
         assert!(Config::from_toml("[llm.mistral]\nrefusal_fallbacks = \"on\"\n").is_err());
         assert!(Config::from_toml("[llm.ollama]\nbase_url = \"m1.lan:11434\"\n").is_err());
         assert!(Config::from_toml("[llm.ollama]\nnum_ctx = 0\n").is_ok());
+    }
+
+    #[test]
+    fn judge_approval_is_configured_and_old_configs_keep_their_meaning() {
+        // Old shapes: classifier and shadow still mean Shieldstral.
+        let old =
+            Config::from_toml("[approval]\nmode = \"shadow\"\nbase_url = \"http://m1.lan:8090\"\n")
+                .unwrap();
+        assert_eq!(old.approval.shadow_backend, ApprovalBackend::Classifier);
+        assert_eq!(
+            old.approval.backend(ApprovalMode::Shadow),
+            Some(ApprovalBackend::Classifier)
+        );
+        assert!(old.uses_classifier() && !old.uses_judge());
+        assert_eq!(old.required_providers(), old.used_providers());
+        assert_eq!(old.approval.judge.max_mismatch, 0.2);
+        assert!(!old.approval.judge.judge_allowed);
+        assert!(Config::from_toml("[approval]\nmode = \"shadow\"\n").is_err());
+
+        // Judge mode needs no classifier server.
+        let cfg = Config::from_toml(&format!(
+            "[approval]\nmode = \"judge\"\n[approval.judge]\nprovider = \"anthropic\"\n\
+             model = \"claude-haiku-5-5\"\neffort = \"low\"\nmax_mismatch = 0.1\n\
+             request_timeout_secs = 10\njudge_allowed = true\n{PROFILE}"
+        ))
+        .unwrap();
+        assert!(cfg.uses_judge() && !cfg.uses_classifier());
+        let j = cfg.judge_llm().unwrap();
+        assert_eq!(
+            (j.provider, j.model.as_str(), j.effort.as_str()),
+            (Provider::Anthropic, "claude-haiku-5-5", "low")
+        );
+        assert_eq!(cfg.approval.judge.max_mismatch, 0.1);
+        assert!(cfg.approval.judge.judge_allowed);
+
+        // Shadow with the judge backend: no classifier either.
+        let cfg = Config::from_toml("[approval]\nmode = \"shadow\"\nshadow_backend = \"judge\"\n")
+            .unwrap();
+        assert!(cfg.uses_judge() && !cfg.uses_classifier());
+
+        // A profile on the judge; its provider's key becomes required.
+        let cfg = Config::from_toml(&format!(
+            "[llm]\nprovider = \"ollama\"\nmodel = \"qwen3:8b\"\n\
+             [approval.judge]\nprovider = \"openai\"\nmodel = \"gpt-judge\"\n\
+             {PROFILE}approval_mode = \"judge\"\n"
+        ))
+        .unwrap();
+        assert!(cfg.uses_judge());
+        assert!(cfg.required_providers().contains(&Provider::OpenAi));
+        let secrets = Secrets {
+            webhook_secret: Some("x".repeat(32)),
+            ..Default::default()
+        };
+        let e = cfg.validate_runtime(&secrets).unwrap_err().to_string();
+        assert!(e.contains("OPENAI_API_KEY"), "{e}");
+
+        for bad in [
+            "[approval]\nmode = \"judge\"\n[approval.judge]\nmax_mismatch = 0.0",
+            "[approval]\nmode = \"judge\"\n[approval.judge]\nmax_mismatch = 1.5",
+            "[approval]\nmode = \"judge\"\n[approval.judge]\nrequest_timeout_secs = 0",
+            "[approval]\nmode = \"judge\"\n[approval.judge]\nmodel = \" \"",
+            "[approval]\nmode = \"judge\"\n[approval.judge]\neffort = \"turbo\"",
+            "[approval]\nmode = \"judge\"\n[approval.judge]\nunknown = 1",
+            // Only Anthropic has a default model.
+            "[approval]\nmode = \"judge\"\n[approval.judge]\nprovider = \"mistral\"",
+            "[approval]\nshadow_backend = \"llm\"",
+        ] {
+            assert!(Config::from_toml(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

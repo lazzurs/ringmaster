@@ -17,6 +17,7 @@ pub mod db;
 pub mod eval;
 pub mod health;
 pub mod http;
+pub mod judge;
 pub mod llm;
 pub mod notify;
 pub mod policy;
@@ -131,9 +132,21 @@ pub async fn serve(config_path: &Path) -> Result<()> {
             "approval classifier configured"
         );
     }
+    let judge =
+        judge::Judge::from_config(&config, &llms)?.map(|j| Arc::new(j.with_health(health.clone())));
+    if let Some(j) = &judge {
+        tracing::info!(
+            provider = %j.provider(),
+            model = j.model(),
+            max_mismatch = j.max_mismatch(),
+            judge_allowed = j.judge_allowed(),
+            "approval judge configured"
+        );
+    }
     let agent = Arc::new(
         Agent::new(config.clone(), db.clone(), llms, tools, notifier.clone())?
             .with_classifier(classifier)
+            .with_judge(judge)
             .with_auth_codes(codes.clone()),
     );
     let wake = Arc::new(Notify::new());
