@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.12](https://github.com/lazzurs/ringmaster/compare/v0.1.11...v0.1.12) (2026-11-28)
+
+
+### Features
+
+* LLM-judge approval mode ([#32](https://github.com/lazzurs/ringmaster/issues/32)) ([81f084f](https://github.com/lazzurs/ringmaster/commit/81f084fc635980983438470428818bb46edf4212))
+
 ## [0.1.11](https://github.com/lazzurs/ringmaster/compare/v0.1.10...v0.1.11) (2026-11-28)
 
 
