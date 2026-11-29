@@ -20,7 +20,7 @@ use serde_json::Value;
 
 use crate::agent::AgentState;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const MIGRATION_1: &str = r#"
 CREATE TABLE deliveries (
@@ -99,6 +99,23 @@ CREATE TABLE auth_code_lockouts (
     failures  INTEGER NOT NULL
 );
 PRAGMA user_version = 2;
+COMMIT;
+"#;
+
+/// Follow-ups (`[agent.follow_up]`): when a job replied and until when a
+/// recording continues its conversation (Unix milliseconds), which
+/// conversation a job belongs to (the id of its first job) and the job it
+/// continued. One transaction, the version bump included.
+const MIGRATION_3: &str = r#"
+BEGIN;
+ALTER TABLE jobs ADD COLUMN replied_at_ms INTEGER;
+ALTER TABLE jobs ADD COLUMN follow_up_until_ms INTEGER;
+ALTER TABLE jobs ADD COLUMN conversation INTEGER;
+ALTER TABLE jobs ADD COLUMN follows INTEGER;
+CREATE INDEX jobs_replied ON jobs(replied_at_ms);
+CREATE INDEX jobs_conversation ON jobs(conversation);
+CREATE INDEX jobs_follows ON jobs(follows);
+PRAGMA user_version = 3;
 COMMIT;
 "#;
 
@@ -198,6 +215,53 @@ pub struct Job {
     pub phone_code: Option<crate::authcode::ScanSummary>,
     /// Set once the transcript is saved, when authorisation codes are on.
     pub code_auth: Option<crate::authcode::CodeAuth>,
+    /// The job whose conversation this one continues (a follow-up).
+    pub follows: Option<i64>,
+}
+
+impl Job {
+    /// When the recording was made (or received, if earlier or unknown).
+    pub fn origin(&self) -> i64 {
+        self.recorded_at_ms
+            .map(|ms| ms / 1000)
+            .map_or(self.created_at, |r| r.min(self.created_at))
+    }
+
+    /// [`Job::origin`] in milliseconds (the receipt time is only known to
+    /// the second).
+    pub fn origin_ms(&self) -> i64 {
+        let received = self.created_at.saturating_mul(1000);
+        self.recorded_at_ms
+            .map_or(received, |r| r.min(received.saturating_add(999)))
+    }
+}
+
+/// What [`Db::link_follow_up`] may link a job to.
+#[derive(Debug, Clone)]
+pub struct LinkRules {
+    /// Profiles whose replies the job may answer (and whose conversations
+    /// it may continue).
+    pub profiles: Vec<String>,
+    /// A conversation with this many follow-ups takes no more.
+    pub max_follow_ups: u32,
+    /// The user asked for a new conversation: report an open window as
+    /// [`Link::Fallback`] (`new_request`) and link nothing.
+    pub new_request: bool,
+}
+
+/// How a new recording relates to earlier conversations.
+#[derive(Debug)]
+pub enum Link {
+    /// No open follow-up window covers the recording: a new conversation.
+    None,
+    /// It answers a conversation whose latest job has not finished yet.
+    Wait { head: i64 },
+    /// It answers a conversation that cannot be continued; it runs as a new
+    /// one.
+    Fallback { previous: i64, reason: &'static str },
+    /// Linked: the job continues `head`'s conversation (`head` is loaded,
+    /// its state usable).
+    Continue { head: Box<Job>, conversation: i64 },
 }
 
 /// What [`Db::claim_next_job`] took off the queue.
@@ -487,6 +551,9 @@ impl Db {
         }
         if version < 2 {
             conn.execute_batch(MIGRATION_2)?;
+        }
+        if version < 3 {
+            conn.execute_batch(MIGRATION_3)?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self {
@@ -892,6 +959,142 @@ impl Db {
         .await
     }
 
+    // ---- follow-ups ----
+
+    /// Record that a job replied at `replied_at_ms`, and until when a
+    /// recording continues its conversation (`None`: it does not), both in
+    /// Unix milliseconds.
+    pub async fn set_reply(
+        &self,
+        id: i64,
+        replied_at_ms: i64,
+        until_ms: Option<i64>,
+    ) -> Result<()> {
+        self.call(move |c| {
+            c.execute(
+                "UPDATE jobs SET replied_at_ms = ?2, follow_up_until_ms = ?3 WHERE id = ?1",
+                params![id, replied_at_ms, until_ms],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Put a claimed job back in the queue until `next_attempt_at` without
+    /// counting the attempt (it is waiting for its conversation, not
+    /// failing).
+    pub async fn defer(&self, id: i64, next_attempt_at: i64) -> Result<()> {
+        self.call(move |c| {
+            c.execute(
+                "UPDATE jobs SET status = 'queued', next_attempt_at = ?2, \
+                 attempts = MAX(attempts - 1, 0), updated_at = ?3 WHERE id = ?1",
+                params![id, next_attempt_at, now()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Decide whether job `id`, recorded at `origin_ms`, continues an earlier
+    /// conversation, and if so link it, in one immediate transaction: two
+    /// recordings never extend the same job.
+    ///
+    /// The reply it answers is the latest reply of `rules.profiles` given
+    /// at or before `origin_ms`; it counts only while that reply's window is
+    /// open. The job then continues the conversation's latest job (its
+    /// head), once that has finished: [`Link::Wait`] while it is queued or
+    /// running, [`Link::Fallback`] when it failed, waits for Approve/Deny,
+    /// no longer loads, cannot take another turn, or has had
+    /// `max_follow_ups`. A job linked before (an attempt that stopped
+    /// before saving its state) continues the same job again.
+    pub async fn link_follow_up(&self, id: i64, origin_ms: i64, rules: LinkRules) -> Result<Link> {
+        let profiles = serde_json::to_string(&rules.profiles)?;
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let linked: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT j.follows, COALESCE(p.conversation, p.id) FROM jobs j \
+                     JOIN jobs p ON p.id = j.follows WHERE j.id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let (head, conversation, relink) = match linked {
+                Some((head, conversation)) => (head, conversation, true),
+                None => {
+                    let previous: Option<(i64, Option<i64>, i64)> = tx
+                        .query_row(
+                            "SELECT id, follow_up_until_ms, COALESCE(conversation, id) FROM jobs \
+                             WHERE replied_at_ms IS NOT NULL AND replied_at_ms <= ?2 AND id != ?1 \
+                             AND profile IN (SELECT value FROM json_each(?3)) \
+                             ORDER BY replied_at_ms DESC, id DESC LIMIT 1",
+                            params![id, origin_ms, profiles],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()?;
+                    let Some((previous, Some(until), conversation)) = previous else {
+                        return Ok(Link::None);
+                    };
+                    if origin_ms > until {
+                        return Ok(Link::None);
+                    }
+                    if rules.new_request {
+                        return Ok(Link::Fallback {
+                            previous,
+                            reason: "new_request",
+                        });
+                    }
+                    // The conversation's latest job: the one nobody follows.
+                    let head: i64 = tx.query_row(
+                        "SELECT id FROM jobs WHERE (id = ?1 OR conversation = ?1) AND id != ?2 \
+                         AND id NOT IN (SELECT follows FROM jobs WHERE follows IS NOT NULL) \
+                         ORDER BY id DESC LIMIT 1",
+                        params![conversation, id],
+                        |r| r.get(0),
+                    )?;
+                    (head, conversation, false)
+                }
+            };
+            let status: String =
+                tx.query_row("SELECT status FROM jobs WHERE id = ?1", [head], |r| r.get(0))?;
+            let reason = match JobStatus::parse(&status) {
+                JobStatus::Queued | JobStatus::Running => return Ok(Link::Wait { head }),
+                JobStatus::AwaitingConfirmation => "awaiting_confirmation",
+                JobStatus::Failed => "previous_failed",
+                JobStatus::Done => match load_job(&tx, head) {
+                    Ok(Some(job)) => match continuable(&job, &rules) {
+                        Ok(()) => {
+                            if !relink {
+                                tx.execute(
+                                    "UPDATE jobs SET follows = ?2, conversation = ?3, profile = ?4, \
+                                     updated_at = ?5 WHERE id = ?1",
+                                    params![id, head, conversation, job.profile, now()],
+                                )?;
+                                tx.execute(
+                                    "UPDATE jobs SET conversation = ?1 WHERE id = ?1 AND conversation IS NULL",
+                                    [conversation],
+                                )?;
+                                tx.commit()?;
+                            }
+                            return Ok(Link::Continue {
+                                head: Box::new(job),
+                                conversation,
+                            });
+                        }
+                        Err(reason) => reason,
+                    },
+                    Ok(None) | Err(LoadError::Unreadable(_)) => "unreadable",
+                    Err(LoadError::Db(e)) => return Err(e),
+                },
+            };
+            Ok(Link::Fallback {
+                previous: head,
+                reason,
+            })
+        })
+        .await
+    }
+
     // ---- confirmations ----
 
     pub async fn create_confirmation(
@@ -1106,7 +1309,7 @@ fn load_job(c: &Connection, id: i64) -> Result<Option<Job>, LoadError> {
         .query_row(
             "SELECT j.id, j.delivery_id, j.profile, j.status, j.attempts, j.created_at, j.transcript, \
              j.transcript_source, j.agent_state, j.retry_notified, d.trigger, d.recorded_at_ms, \
-             d.audio_path, d.phone_transcription, d.phone_code, j.code_auth \
+             d.audio_path, d.phone_transcription, d.phone_code, j.code_auth, j.follows \
              FROM jobs j JOIN deliveries d ON d.delivery_id = j.delivery_id WHERE j.id = ?1",
             [id],
             |r| {
@@ -1134,6 +1337,7 @@ fn load_job(c: &Connection, id: i64) -> Result<Option<Job>, LoadError> {
                         code_auth: r
                             .get::<_, Option<String>>(15)?
                             .and_then(|s| serde_json::from_str(&s).ok()),
+                        follows: r.get(16)?,
                     },
                     r.get::<_, Option<String>>(8)?,
                 ))
@@ -1150,6 +1354,34 @@ fn load_job(c: &Connection, id: i64) -> Result<Option<Job>, LoadError> {
         );
     }
     Ok(Some(job))
+}
+
+/// Whether a finished job's conversation can take another user turn.
+fn continuable(job: &Job, rules: &LinkRules) -> Result<(), &'static str> {
+    if !rules.profiles.contains(&job.profile) {
+        return Err("profile");
+    }
+    let Some(state) = &job.agent_state else {
+        return Err("unreadable");
+    };
+    if state.follow_ups >= rules.max_follow_ups {
+        return Err("limit");
+    }
+    let last_is_reply = state
+        .messages
+        .last()
+        .and_then(|m| m.get("role"))
+        .and_then(Value::as_str)
+        == Some("assistant");
+    // Only a plain final reply: no pending turn, no capture guarantee.
+    if state.final_text.is_none()
+        || state.pending.is_some()
+        || state.capture.is_some()
+        || !last_is_reply
+    {
+        return Err("unusable");
+    }
+    Ok(())
 }
 
 /// Mark an unloadable job failed and audit it, salvaging whatever is still
@@ -1256,6 +1488,12 @@ fn record_failures(
 
 pub fn now() -> i64 {
     jiff::Timestamp::now().as_second()
+}
+
+/// Now, in milliseconds (follow-up windows: an answer can come within the
+/// second of the question).
+pub fn now_ms() -> i64 {
+    jiff::Timestamp::now().as_millisecond()
 }
 
 fn check_file(path: &Path) -> CheckOutcome {
@@ -1769,5 +2007,226 @@ mod tests {
         drop(db);
         // Opening again does not run the migration twice.
         Db::open(&path).unwrap();
+    }
+    /// A finished job of `profile` recorded and received at `at`, that
+    /// replied at `at + 10`, its window open until `until`.
+    async fn replied(db: &Db, id: &str, profile: &str, at: i64, until: Option<i64>) -> i64 {
+        let job = queued(db, id, profile, at).await;
+        let state = AgentState {
+            model: "m".into(),
+            messages: vec![
+                serde_json::json!({"role": "user", "content": "q"}),
+                serde_json::json!({"role": "assistant", "content": "Which one?"}),
+            ],
+            final_text: Some("Which one?".into()),
+            ..Default::default()
+        };
+        db.save_agent_state(job, &state).await.unwrap();
+        db.finish_job(job, JobStatus::Done, Some("Which one?".into()), None)
+            .await
+            .unwrap();
+        db.set_reply(job, at + 10, until).await.unwrap();
+        job
+    }
+
+    async fn queued(db: &Db, id: &str, profile: &str, at: i64) -> i64 {
+        let mut d = delivery(id, Some(profile));
+        d.received_at = at;
+        d.recorded_at_ms = Some(at * 1000);
+        match db.insert_delivery(d, true).await.unwrap() {
+            InsertOutcome::Queued { job_id } => job_id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn rules(profiles: &[&str]) -> LinkRules {
+        LinkRules {
+            profiles: profiles.iter().map(|p| p.to_string()).collect(),
+            max_follow_ups: 3,
+            new_request: false,
+        }
+    }
+
+    async fn link(db: &Db, id: i64, origin: i64, rules: LinkRules) -> Link {
+        db.link_follow_up(id, origin, rules).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn follow_ups_link_inside_the_window_only() {
+        let db = Db::open_in_memory().unwrap();
+        let a = replied(&db, "a", "command", 1000, Some(1190)).await;
+        // Recorded before the reply, after the window, or answering another
+        // profile: a new conversation.
+        let b = queued(&db, "b", "command", 1005).await;
+        assert!(matches!(
+            link(&db, b, 1005, rules(&["command"])).await,
+            Link::None
+        ));
+        assert!(matches!(
+            link(&db, b, 1191, rules(&["command"])).await,
+            Link::None
+        ));
+        assert!(matches!(
+            link(&db, b, 1100, rules(&["other"])).await,
+            Link::None
+        ));
+        // "New request" inside the window: reported, not linked.
+        let mut r = rules(&["command"]);
+        r.new_request = true;
+        assert!(matches!(
+            link(&db, b, 1100, r).await,
+            Link::Fallback { previous, reason: "new_request" } if previous == a
+        ));
+        // Inside the window: linked to A.
+        match link(&db, b, 1100, rules(&["command"])).await {
+            Link::Continue { head, conversation } => {
+                assert_eq!((head.id, conversation), (a, a));
+                assert_eq!(head.agent_state.unwrap().messages.len(), 2);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(db.get_job(b).await.unwrap().unwrap().follows, Some(a));
+        // Asking again (an attempt that stopped before saving) links the
+        // same job, whatever the window says now.
+        assert!(matches!(
+            link(&db, b, 5000, rules(&["command"])).await,
+            Link::Continue { head, .. } if head.id == a
+        ));
+        // A later reply without a window closes A's.
+        let c = replied(&db, "c", "command", 1120, None).await;
+        let d = queued(&db, "d", "command", 1140).await;
+        assert!(matches!(
+            link(&db, d, 1140, rules(&["command"])).await,
+            Link::None
+        ));
+        let _ = c;
+    }
+
+    #[tokio::test]
+    async fn two_recordings_never_extend_the_same_job() {
+        let db = Db::open_in_memory().unwrap();
+        let a = replied(&db, "a", "command", 1000, Some(1190)).await;
+        let b = queued(&db, "b", "command", 1100).await;
+        let c = queued(&db, "c", "command", 1101).await;
+        let _b_claim = db.claim_next_job(2000, &[]).await.unwrap();
+        assert!(
+            matches!(link(&db, b, 1100, rules(&["command"])).await, Link::Continue { head, .. } if head.id == a)
+        );
+        // B is running: C waits for it, then continues B, not A.
+        assert!(
+            matches!(link(&db, c, 1101, rules(&["command"])).await, Link::Wait { head } if head == b)
+        );
+        db.defer(b, 2000).await.unwrap();
+        assert!(
+            matches!(link(&db, c, 1101, rules(&["command"])).await, Link::Wait { head } if head == b)
+        );
+        let state = AgentState {
+            messages: vec![
+                serde_json::json!({"role": "user", "content": "q"}),
+                serde_json::json!({"role": "assistant", "content": "a"}),
+                serde_json::json!({"role": "user", "content": "b"}),
+                serde_json::json!({"role": "assistant", "content": "done"}),
+            ],
+            final_text: Some("done".into()),
+            follow_ups: 1,
+            ..Default::default()
+        };
+        db.save_agent_state(b, &state).await.unwrap();
+        db.finish_job(b, JobStatus::Done, None, None).await.unwrap();
+        match link(&db, c, 1101, rules(&["command"])).await {
+            Link::Continue { head, conversation } => {
+                assert_eq!((head.id, conversation), (b, a));
+                assert_eq!(head.agent_state.unwrap().messages.len(), 4);
+            }
+            other => panic!("{other:?}"),
+        }
+        let job = db.get_job(c).await.unwrap().unwrap();
+        assert_eq!(job.follows, Some(b));
+        // The deferred attempt was not counted.
+        assert_eq!(db.get_job(b).await.unwrap().unwrap().attempts, 0);
+    }
+
+    #[tokio::test]
+    async fn conversations_that_cannot_continue_fall_back() {
+        let db = Db::open_in_memory().unwrap();
+        let fallback = |l: Link| match l {
+            Link::Fallback { reason, .. } => reason,
+            other => panic!("{other:?}"),
+        };
+        // Waiting for Approve/Deny, failed, unreadable, at the limit.
+        let a = replied(&db, "a", "command", 1000, Some(1190)).await;
+        let b = queued(&db, "b", "command", 1100).await;
+        db.set_status(a, JobStatus::AwaitingConfirmation)
+            .await
+            .unwrap();
+        assert_eq!(
+            fallback(link(&db, b, 1100, rules(&["command"])).await),
+            "awaiting_confirmation"
+        );
+        db.set_status(a, JobStatus::Failed).await.unwrap();
+        assert_eq!(
+            fallback(link(&db, b, 1100, rules(&["command"])).await),
+            "previous_failed"
+        );
+        db.set_status(a, JobStatus::Done).await.unwrap();
+        let mut r = rules(&["command"]);
+        r.max_follow_ups = 0;
+        assert_eq!(fallback(link(&db, b, 1100, r).await), "limit");
+        db.call(move |c| {
+            c.execute(
+                "UPDATE jobs SET agent_state = '{not json' WHERE id = ?1",
+                [a],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            fallback(link(&db, b, 1100, rules(&["command"])).await),
+            "unreadable"
+        );
+        // None of these linked anything.
+        assert_eq!(db.get_job(b).await.unwrap().unwrap().follows, None);
+        // A reply that is not a plain final answer cannot take a turn.
+        let c = replied(&db, "c", "command", 2000, Some(2190)).await;
+        let mut job = db.get_job(c).await.unwrap().unwrap();
+        let state = job.agent_state.as_mut().unwrap();
+        state.messages.pop();
+        db.save_agent_state(c, state).await.unwrap();
+        let d = queued(&db, "d", "command", 2100).await;
+        assert_eq!(
+            fallback(link(&db, d, 2100, rules(&["command"])).await),
+            "unusable"
+        );
+    }
+
+    #[tokio::test]
+    async fn version_2_databases_get_the_follow_up_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v2.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(MIGRATION_1).unwrap();
+            c.execute_batch(MIGRATION_2).unwrap();
+            c.execute(
+                "INSERT INTO deliveries (delivery_id, received_at, trigger, is_test, outcome, \
+                 phone_transcription, profile) VALUES ('d', 1000, 't', 0, 'queued', 'hi', 'command')",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO jobs (delivery_id, profile, status, next_attempt_at, created_at, updated_at) \
+                 VALUES ('d', 'command', 'queued', 1000, 1000, 1000)",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let job = ready(db.claim_next_job(1000, &[]).await.unwrap());
+        assert_eq!(job.follows, None);
+        assert!(matches!(
+            link(&db, job.id, 1000, rules(&["command"])).await,
+            Link::None
+        ));
     }
 }

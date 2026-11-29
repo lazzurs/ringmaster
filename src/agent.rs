@@ -19,8 +19,10 @@ use sha2::{Digest, Sha256};
 use crate::authcode::{AuthCodes, CodeAuth};
 use crate::capture::{self, CaptureLog, Check, FallbackProgress, Requirement, SavedCall};
 use crate::classifier::{Classifier, ClassifyError, ProposedCall, Verdict};
-use crate::config::{ApprovalBackend, ApprovalMode, Config, OnMissing, ProfileConfig};
-use crate::db::{Db, Job, JobStatus};
+use crate::config::{
+    ApprovalBackend, ApprovalMode, Config, FollowUpAfter, OnMissing, ProfileConfig,
+};
+use crate::db::{Db, Job, JobStatus, Link, LinkRules};
 use crate::judge::{Judge, JudgeError};
 use crate::llm::{ChatModel, ChatRequest, LlmError, Llms, Provider, StopKind, ToolResult};
 use crate::notify::{Kind, Notification, Notifier};
@@ -58,6 +60,14 @@ pub struct AgentState {
     /// `require` (`src/capture.rs`). Unset: no guarantee, as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<CaptureLog>,
+    /// Follow-ups this conversation has had (`[agent.follow_up]`): 0 for a
+    /// job that started it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub follow_ups: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// A `code` call that ran because the request carried its code.
@@ -355,12 +365,184 @@ impl Agent {
         // is told at the end, however the job ends.
         let note = |text: String| with_code_note(with_auto_approved_note(text, &state), &state);
         match outcome {
-            Ok(AgentOutcome::Final(t)) => Ok(AgentOutcome::Final(note(t))),
+            Ok(AgentOutcome::Final(t)) => {
+                let t = note(t);
+                Ok(AgentOutcome::Final(self.open_window(job, &state, t).await))
+            }
             Ok(AgentOutcome::Refused(t)) => Ok(AgentOutcome::Refused(note(t))),
             Ok(AgentOutcome::GaveUp(t)) => Ok(AgentOutcome::GaveUp(note(t))),
             Err(AgentError::Permanent(e)) => Err(AgentError::Permanent(note(e))),
             other => other,
         }
+    }
+
+    /// Whether a new recording continues an earlier conversation
+    /// (`[agent.follow_up]`). Never fails: anything that stops a
+    /// continuation (no open window, "new request", a conversation that
+    /// cannot be loaded or continued, a database error) runs the recording
+    /// as a new conversation. `wait_until`: how long it may wait for the
+    /// conversation's latest job to finish.
+    ///
+    /// Jobs of a profile with `require` (captures) never continue a
+    /// conversation and are never continued: a capture saves the whole
+    /// transcript as a new note.
+    pub async fn follow_up(&self, job: &Job, req: &Request<'_>, wait_until: i64) -> FollowUp {
+        let f = &self.config.agent.follow_up;
+        if !f.enabled || job.agent_state.is_some() || self.requirements.contains_key(&job.profile) {
+            return FollowUp::New;
+        }
+        let profiles = if f.same_profile_only {
+            vec![job.profile.clone()]
+        } else {
+            self.config
+                .profiles
+                .keys()
+                .filter(|n| !self.requirements.contains_key(*n))
+                .cloned()
+                .collect()
+        };
+        let rules = LinkRules {
+            profiles,
+            max_follow_ups: f.max_follow_ups,
+            new_request: starts_with_phrase(req.transcript, &f.new_request_phrases),
+        };
+        let link = match self.db.link_follow_up(job.id, job.origin_ms(), rules).await {
+            Ok(link) => link,
+            Err(e) => {
+                tracing::warn!(job = job.id, error = %e, "could not check for a follow-up; running as a new request");
+                metrics::counter!("ringmaster_follow_up_fallbacks_total", "reason" => "error")
+                    .increment(1);
+                return FollowUp::New;
+            }
+        };
+        let (head, conversation) = match link {
+            Link::None => return FollowUp::New,
+            Link::Wait { head } if crate::db::now() < wait_until => {
+                tracing::debug!(job = job.id, head, "follow-up waits for its conversation");
+                return FollowUp::Wait;
+            }
+            Link::Wait { head } => {
+                self.fell_back(job, head, "waited_too_long").await;
+                return FollowUp::New;
+            }
+            Link::Fallback { previous, reason } => {
+                self.fell_back(job, previous, reason).await;
+                return FollowUp::New;
+            }
+            Link::Continue { head, conversation } => (head, conversation),
+        };
+        let Some(mut state) = head.agent_state.clone() else {
+            self.fell_back(job, head.id, "unreadable").await;
+            return FollowUp::New;
+        };
+        // The conversation, its provider, model, system prompt and tools
+        // as they were; what this job did is its own.
+        state.final_text = None;
+        state.pending = None;
+        state.iterations = 0;
+        state.auto_approved.clear();
+        state.code_authorised.clear();
+        state.capture = None;
+        state.follow_ups += 1;
+        let llm = self.llms.get(state.provider);
+        state.messages.push(llm.user_message(&follow_up_text(
+            &self.config,
+            &Context {
+                trigger: &job.trigger,
+                recorded_at_ms: job.recorded_at_ms,
+                transcript_source: req.transcript_source,
+                transcript: req.transcript,
+                unavailable: &[],
+            },
+        )));
+        if let Err(e) = self.db.save_agent_state(job.id, &state).await {
+            // The run saves again after its first step; a retry links the
+            // same job again.
+            tracing::warn!(job = job.id, error = %e, "saving the follow-up's conversation failed");
+        }
+        tracing::info!(
+            job = job.id,
+            follows = head.id,
+            conversation,
+            follow_ups = state.follow_ups,
+            "continuing the previous conversation"
+        );
+        metrics::counter!("ringmaster_follow_ups_total").increment(1);
+        self.audit(
+            job,
+            "follow_up",
+            json!({
+                "follows": head.id,
+                "conversation": conversation,
+                "follow_ups": state.follow_ups,
+                "profile": head.profile,
+            }),
+        )
+        .await;
+        let mut next = job.clone();
+        next.profile = head.profile.clone();
+        next.follows = Some(head.id);
+        next.agent_state = Some(state);
+        FollowUp::Continued(Box::new(next))
+    }
+
+    /// A recording that answered a conversation runs as a new one.
+    async fn fell_back(&self, job: &Job, previous: i64, reason: &'static str) {
+        tracing::info!(
+            job = job.id,
+            previous,
+            reason,
+            "not continuing the previous conversation"
+        );
+        metrics::counter!("ringmaster_follow_up_fallbacks_total", "reason" => reason).increment(1);
+        self.audit(
+            job,
+            "follow_up_fallback",
+            json!({ "previous": previous, "reason": reason }),
+        )
+        .await;
+    }
+
+    /// After a final reply (`[agent.follow_up]` on, not a capture): record
+    /// when it was given and, if it asked a question (or `after = "any"`)
+    /// and the conversation may take more follow-ups, until when a
+    /// recording continues it. A question's reply then says so. A database
+    /// error opens no window and never fails the job.
+    async fn open_window(&self, job: &Job, state: &AgentState, text: String) -> String {
+        let f = &self.config.agent.follow_up;
+        if !f.enabled || self.requirements.contains_key(&job.profile) {
+            return text;
+        }
+        let llm = self.llms.get(state.provider);
+        let asked = state
+            .messages
+            .last()
+            .filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+            .is_some_and(|m| asks_question(&llm.final_text(m)));
+        let now = crate::db::now_ms();
+        let open = state.follow_ups < f.max_follow_ups && (asked || f.after == FollowUpAfter::Any);
+        let until = open.then(|| now + f.window_secs as i64 * 1000);
+        if let Err(e) = self.db.set_reply(job.id, now, until).await {
+            tracing::warn!(job = job.id, error = %e, "could not record the reply; no follow-up window");
+            return text;
+        }
+        let Some(until) = until else {
+            return text;
+        };
+        self.audit(
+            job,
+            "follow_up_window",
+            json!({ "until_ms": until, "question": asked, "follow_ups": state.follow_ups }),
+        )
+        .await;
+        if !asked {
+            return text;
+        }
+        format!(
+            "{}\n\n(Waiting for your answer until {}.)",
+            text.trim_end(),
+            local_time(&self.config, until)
+        )
     }
 
     /// The capture guarantee (`src/capture.rs`): a job of a profile with
@@ -1897,6 +2079,22 @@ pub struct Context<'a> {
 /// The first user message. Volatile context goes here, never in the system
 /// prompt, so the cached prefix (tools + system) stays identical.
 pub fn context_text(config: &Config, c: &Context<'_>) -> String {
+    context_with(config, c, "")
+}
+
+/// The user message of a follow-up: the same context as the first message,
+/// saying that it continues the conversation. Appended to the history, so
+/// the cached prefix is untouched.
+pub fn follow_up_text(config: &Config, c: &Context<'_>) -> String {
+    context_with(
+        config,
+        c,
+        "Follow-up: this recording continues the conversation above (often the answer to your \
+         last question).\n",
+    )
+}
+
+fn context_with(config: &Config, c: &Context<'_>, note: &str) -> String {
     let tz = jiff::tz::TimeZone::get(&config.agent.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
     let fmt = |ts: jiff::Timestamp| {
         ts.to_zoned_datetime(tz.clone())
@@ -1918,12 +2116,63 @@ pub fn context_text(config: &Config, c: &Context<'_>) -> String {
         )
     };
     format!(
-        "<context>\nCurrent time: {now} ({tzname})\nRecorded at: {recorded}\nGesture: {trigger}\nTranscript source: {source}\n{unavailable}</context>\n<transcript>\n{text}\n</transcript>",
+        "<context>\nCurrent time: {now} ({tzname})\nRecorded at: {recorded}\nGesture: {trigger}\nTranscript source: {source}\n{unavailable}{note}</context>\n<transcript>\n{text}\n</transcript>",
         tzname = config.agent.timezone,
         trigger = c.trigger,
         source = c.transcript_source,
         text = c.transcript.trim(),
     )
+}
+
+/// What [`Agent::follow_up`] decided for a new recording.
+pub enum FollowUp {
+    /// Run it as a new conversation.
+    New,
+    /// It answers a conversation whose latest job is still being worked on:
+    /// try again shortly.
+    Wait,
+    /// It continues an earlier conversation: the job (with the
+    /// conversation's profile) holding the conversation plus the new user
+    /// turn, already saved.
+    Continued(Box<Job>),
+}
+
+/// Whether a reply asks the user something: a sentence ending in `?`
+/// (closing quotes and brackets aside).
+pub fn asks_question(text: &str) -> bool {
+    let closing = |c: char| matches!(c, '"' | '\'' | ')' | ']' | '\u{201d}' | '\u{2019}');
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '?' {
+            continue;
+        }
+        while chars.peek().copied().is_some_and(closing) {
+            chars.next();
+        }
+        if chars.peek().is_none_or(|n| n.is_whitespace()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the transcript starts with one of `phrases` (case, punctuation
+/// and spacing ignored), e.g. "New request: add milk".
+pub fn starts_with_phrase(transcript: &str, phrases: &[String]) -> bool {
+    let words = crate::authcode::normalise(transcript);
+    phrases.iter().any(|p| {
+        let p = crate::authcode::normalise(p);
+        !p.is_empty() && words.starts_with(&p)
+    })
+}
+
+/// `ms` (Unix milliseconds) as a local clock time ("14:05") in
+/// `agent.timezone`.
+fn local_time(config: &Config, ms: i64) -> String {
+    let tz = jiff::tz::TimeZone::get(&config.agent.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
+    jiff::Timestamp::from_millisecond(ms)
+        .map(|t| t.to_zoned_datetime(tz).strftime("%H:%M").to_string())
+        .unwrap_or_else(|_| "soon".into())
 }
 
 /// The error result for a conditional `deny`.
@@ -2446,5 +2695,63 @@ mod tests {
              {\"action\":\"alarm_control_panel.alarm_disarm\"} (code \"alarm\")"
         );
         assert_eq!(with_code_note("x".into(), &AgentState::default()), "x");
+    }
+    #[test]
+    fn questions_and_new_request_phrases_are_recognised() {
+        for q in [
+            "Which board, Inbox or Shopping?",
+            "Which light? I can see two.",
+            "Did you mean \"Inbox?\"",
+            "Kitchen or hall?\n",
+        ] {
+            assert!(asks_question(q), "{q}");
+        }
+        for not in [
+            "Added \"buy coffee\" to Inbox.",
+            "Opened https://x.test/?q=1 for you.",
+            "",
+        ] {
+            assert!(!asks_question(not), "{not}");
+        }
+        let phrases: Vec<String> = vec!["new request".into(), "start over".into()];
+        assert!(starts_with_phrase("New request: add milk", &phrases));
+        assert!(starts_with_phrase("  start, over. Lights off", &phrases));
+        assert!(!starts_with_phrase("Inbox", &phrases));
+        assert!(!starts_with_phrase("Add a new request card", &phrases));
+        assert!(!starts_with_phrase("new", &phrases));
+    }
+
+    #[test]
+    fn follow_up_messages_say_so_and_states_keep_their_shape() {
+        let config = Config::from_toml("").unwrap();
+        let c = Context {
+            trigger: "double-click-hold",
+            recorded_at_ms: Some(0),
+            transcript_source: "phone",
+            transcript: " Inbox ",
+            unavailable: &[],
+        };
+        let first = context_text(&config, &c);
+        assert!(!first.contains("Follow-up"));
+        let text = follow_up_text(&config, &c);
+        assert!(text.starts_with("<context>\nCurrent time: "), "{text}");
+        assert!(text.contains("Transcript source: phone\nFollow-up: this recording continues"));
+        assert!(text.ends_with("</context>\n<transcript>\nInbox\n</transcript>"));
+
+        let s = AgentState::default();
+        assert!(
+            serde_json::to_value(&s)
+                .unwrap()
+                .get("follow_ups")
+                .is_none()
+        );
+        let s = AgentState {
+            follow_ups: 2,
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["follow_ups"], 2);
+        let back: AgentState = serde_json::from_value(v).unwrap();
+        assert_eq!(back.follow_ups, 2);
     }
 }

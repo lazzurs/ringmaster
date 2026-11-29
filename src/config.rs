@@ -392,6 +392,9 @@ pub struct AgentConfig {
     /// Jobs processed at the same time, so one slow or hung job does not
     /// hold up the rest of the queue.
     pub worker_concurrency: usize,
+    /// `[agent.follow_up]`: a recording soon after a reply continues that
+    /// conversation.
+    pub follow_up: FollowUpConfig,
 }
 
 impl Default for AgentConfig {
@@ -409,9 +412,65 @@ impl Default for AgentConfig {
             max_tool_result_chars: 20_000,
             attempt_timeout_secs: 900,
             worker_concurrency: 2,
+            follow_up: FollowUpConfig::default(),
         }
     }
 }
+
+/// `[agent.follow_up]`: a recording made within `window_secs` of a reply
+/// (by default only a reply that asked a question) continues that job's
+/// conversation instead of starting a new one. Off by default.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FollowUpConfig {
+    pub enabled: bool,
+    /// How long after a reply a recording counts as a follow-up (by its
+    /// recording time).
+    pub window_secs: u64,
+    /// Only a recording routed to the same profile continues a
+    /// conversation. Either way a follow-up keeps the original profile, its
+    /// tools, provider, model and system prompt.
+    pub same_profile_only: bool,
+    /// Which replies open the window: `question` (the reply asks
+    /// something) or `any`.
+    pub after: FollowUpAfter,
+    /// Follow-ups per conversation; the last one opens no window.
+    pub max_follow_ups: u32,
+    /// A recording starting with one of these starts a new conversation.
+    pub new_request_phrases: Vec<String>,
+}
+
+impl Default for FollowUpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            window_secs: 180,
+            same_profile_only: true,
+            after: FollowUpAfter::Question,
+            max_follow_ups: 5,
+            new_request_phrases: vec![
+                "new request".into(),
+                "start over".into(),
+                "new conversation".into(),
+            ],
+        }
+    }
+}
+
+/// Which replies `[agent.follow_up]` waits for an answer to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowUpAfter {
+    /// Only a reply that asks a question.
+    Question,
+    /// Every reply.
+    Any,
+}
+
+/// Upper bound for `agent.follow_up.window_secs`.
+pub const MAX_FOLLOW_UP_WINDOW_SECS: u64 = 3600;
+/// Upper bound for `agent.follow_up.max_follow_ups`.
+pub const MAX_FOLLOW_UPS: u32 = 20;
 
 /// Upper bound for `agent.worker_concurrency`: one SQLite connection and a
 /// single host do not gain from more.
@@ -1576,6 +1635,19 @@ impl Config {
         if self.server.shutdown_grace_secs == 0 {
             bail!("server.shutdown_grace_secs must be at least 1");
         }
+        let f = &self.agent.follow_up;
+        if !(1..=MAX_FOLLOW_UP_WINDOW_SECS).contains(&f.window_secs) {
+            bail!("agent.follow_up.window_secs must be between 1 and {MAX_FOLLOW_UP_WINDOW_SECS}");
+        }
+        if !(1..=MAX_FOLLOW_UPS).contains(&f.max_follow_ups) {
+            bail!("agent.follow_up.max_follow_ups must be between 1 and {MAX_FOLLOW_UPS}");
+        }
+        if f.new_request_phrases
+            .iter()
+            .any(|p| crate::authcode::normalise(p).is_empty())
+        {
+            bail!("agent.follow_up.new_request_phrases must not hold empty phrases");
+        }
         if !(1..=MAX_DECODE_CONCURRENCY).contains(&self.stt.decode_concurrency) {
             bail!("stt.decode_concurrency must be between 1 and {MAX_DECODE_CONCURRENCY}");
         }
@@ -1853,6 +1925,38 @@ mod tests {
         let cfg = Config::from_toml("[agent]\nworker_concurrency = 1\nattempt_timeout_secs = 60")
             .unwrap();
         assert_eq!(cfg.agent.worker_concurrency, 1);
+    }
+
+    #[test]
+    fn follow_up_settings_default_off_and_are_checked() {
+        let f = Config::from_toml("").unwrap().agent.follow_up;
+        assert!(!f.enabled);
+        assert_eq!(f.window_secs, 180);
+        assert!(f.same_profile_only);
+        assert_eq!(f.after, FollowUpAfter::Question);
+        assert_eq!(f.max_follow_ups, 5);
+        assert!(f.new_request_phrases.iter().any(|p| p == "start over"));
+        let cfg = Config::from_toml(
+            "[agent.follow_up]\nenabled = true\nwindow_secs = 60\nsame_profile_only = false\n\
+             after = \"any\"\nmax_follow_ups = 2\nnew_request_phrases = [\"forget that\"]",
+        )
+        .unwrap();
+        let f = cfg.agent.follow_up;
+        assert!(f.enabled && !f.same_profile_only);
+        assert_eq!((f.window_secs, f.max_follow_ups), (60, 2));
+        assert_eq!(f.after, FollowUpAfter::Any);
+        assert_eq!(f.new_request_phrases, ["forget that"]);
+        for bad in [
+            "[agent.follow_up]\nwindow_secs = 0",
+            "[agent.follow_up]\nwindow_secs = 3601",
+            "[agent.follow_up]\nmax_follow_ups = 0",
+            "[agent.follow_up]\nmax_follow_ups = 21",
+            "[agent.follow_up]\nafter = \"sometimes\"",
+            "[agent.follow_up]\nnew_request_phrases = [\" , \"]",
+            "[agent.follow_up]\nunknown = 1",
+        ] {
+            assert!(Config::from_toml(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -23,7 +23,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{Agent, AgentError, AgentOutcome, Request};
+use crate::agent::{Agent, AgentError, AgentOutcome, FollowUp, Request};
 use crate::audio::{Decoded, Decoder};
 use crate::authcode::{self, CodeAuth};
 use crate::config::{Config, WORKER_LOOP_MAX_WAIT_SECS};
@@ -31,6 +31,9 @@ use crate::db::{Claim, Db, Job, JobStatus, LockoutRule, Quarantined, now};
 use crate::health::Health;
 use crate::notify::{Kind, Notification, Notifier};
 use crate::stt::{SttError, Transcriber};
+
+/// How often a follow-up waiting for its conversation looks again.
+const FOLLOW_UP_POLL_SECS: i64 = 2;
 
 pub struct Worker {
     pub config: Arc<Config>,
@@ -242,6 +245,11 @@ impl Worker {
                 "panicked"
             }
         };
+        // A follow-up waiting for its conversation comes back in a moment;
+        // its polls are not job outcomes.
+        if outcome == "waiting" {
+            return;
+        }
         metrics::counter!("ringmaster_jobs_total", "outcome" => outcome).increment(1);
         self.health.record_outcome(job.id, outcome, now());
         metrics::histogram!("ringmaster_job_step_seconds").record(started.elapsed().as_secs_f64());
@@ -286,9 +294,20 @@ impl Worker {
 
     /// When the recording was made (or received, if earlier is unknown).
     fn origin(job: &Job) -> i64 {
-        job.recorded_at_ms
-            .map(|ms| ms / 1000)
-            .map_or(job.created_at, |r| r.min(job.created_at))
+        job.origin()
+    }
+
+    /// Until when a follow-up may wait for its conversation's latest job:
+    /// long enough for that job's attempt, never so long that the
+    /// follow-up itself gets too old to run.
+    fn follow_up_wait_until(&self, job: &Job) -> i64 {
+        let a = &self.config.agent;
+        let wait = a
+            .follow_up
+            .window_secs
+            .saturating_add(a.attempt_timeout_secs) as i64;
+        let max_age = self.max_age(job);
+        Self::origin(job) + wait.min((max_age - 60).max(max_age / 2))
     }
 
     async fn process(&self, job: &Job) -> Result<&'static str, JobError> {
@@ -346,6 +365,28 @@ impl Worker {
             transcript: &text,
             transcript_source: &source,
             code_auth: code_auth.as_ref(),
+        };
+        // A recording soon after a reply may continue that conversation;
+        // it waits (without taking a slot) while the conversation's latest
+        // job is still running.
+        let continued;
+        let job = match self
+            .agent
+            .follow_up(job, &req, self.follow_up_wait_until(job))
+            .await
+        {
+            FollowUp::New => job,
+            FollowUp::Continued(j) => {
+                continued = j;
+                &*continued
+            }
+            FollowUp::Wait => {
+                if let Err(e) = self.db.defer(job.id, now() + FOLLOW_UP_POLL_SECS).await {
+                    // Left `running`: the next sweep requeues it.
+                    tracing::error!(error = %e, "could not put a waiting follow-up back in the queue");
+                }
+                return Ok("waiting");
+            }
         };
         match self.agent.run(job, &req).await {
             Ok(AgentOutcome::Final(reply)) => {

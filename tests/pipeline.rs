@@ -5460,3 +5460,408 @@ async fn shadow_judge_with_judge_allowed_records_allow_calls_and_still_runs_them
         (Some("uncertain"), Some("shadow"))
     );
 }
+
+// ------------------------------------------------------------- follow-ups
+
+/// The test config (one job at a time unless `agent` says otherwise) with
+/// follow-ups on, plus `extra`.
+fn follow_up_config(agent: &str, extra: &str) -> String {
+    format!(
+        "{}\n[agent.follow_up]\nenabled = true\n{extra}\n",
+        config_agent(agent)
+    )
+}
+
+/// A command recording (phone transcription only; whisper is down in these
+/// tests) on `trigger`.
+async fn queue_on(h: &Harness, delivery: &str, trigger: &str, phone_text: &str) {
+    let (ct, body) = multipart(Some(TONE), Some(phone_text), false);
+    let (status, text) = send(
+        h,
+        signed_request(delivery, trigger, false, &ct, body, now()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{text}");
+}
+
+async fn audit_of_job(h: &Harness, job: i64, kind: &str) -> Vec<Value> {
+    h.db.audit_entries(job)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(k, _)| k == kind)
+        .map(|(_, v)| v)
+        .collect()
+}
+
+/// The text of the last message of model request `n`, and how many
+/// messages it had.
+fn last_user_text(h: &Harness, n: usize) -> (String, usize) {
+    let seen = h.claude_seen.lock().unwrap();
+    let messages = seen[n]["messages"].as_array().unwrap();
+    let last = messages.last().unwrap();
+    assert_eq!(last["role"], "user");
+    (
+        last["content"][0]["text"].as_str().unwrap().to_string(),
+        messages.len(),
+    )
+}
+
+fn sql(h: &Harness, statement: &str) {
+    rusqlite::Connection::open(&h.db_path)
+        .unwrap()
+        .execute(statement, [])
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_answer_continues_the_conversation_that_asked() {
+    let h = harness_config(
+        &follow_up_config("worker_concurrency = 1", ""),
+        vec![
+            final_turn("Which light, kitchen or hall?"),
+            tool_use_turn(
+                "toolu_2",
+                "home__set_light",
+                json!({"name": "kitchen", "on": true}),
+            ),
+            final_turn("Kitchen light on."),
+        ],
+        None,
+        |home| vec![home],
+    )
+    .await;
+    queue_command(&h, "rec-ask", "turn on the light").await;
+    tick(&h).await;
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0]
+            .body
+            .starts_with("Which light, kitchen or hall?\n\n(Waiting for your answer until "),
+        "{}",
+        notes[0].body
+    );
+    let window = &audit_of_job(&h, 1, "follow_up_window").await[0];
+    assert_eq!(window["question"], true);
+
+    queue_command(&h, "rec-answer", "Kitchen").await;
+    tick(&h).await;
+    assert_eq!(
+        *h.mcp_calls.lock().unwrap(),
+        vec!["set_light kitchen true".to_string()]
+    );
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    // Not a question: no window note.
+    assert_eq!(notes[0].body, "Kitchen light on.");
+
+    let seen = h.claude_seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3);
+    // The same conversation: system prompt, tools and history unchanged,
+    // the answer appended as a user turn.
+    let (first, second) = (&seen[0], &seen[1]);
+    assert_eq!(second["system"], first["system"]);
+    assert_eq!(second["tools"], first["tools"]);
+    assert_eq!(second["model"], first["model"]);
+    assert_eq!(second["messages"][0], first["messages"][0]);
+    assert_eq!(second["messages"][1]["role"], "assistant");
+    assert_eq!(
+        second["messages"][1]["content"][0]["text"],
+        "Which light, kitchen or hall?"
+    );
+    let (text, n) = last_user_text(&h, 1);
+    assert_eq!(n, 3);
+    assert!(
+        text.contains("Follow-up: this recording continues"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("<transcript>\nKitchen\n</transcript>"),
+        "{text}"
+    );
+    assert!(text.contains("Transcript source: phone"));
+
+    let job = h.db.get_job(2).await.unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Done);
+    assert_eq!(job.follows, Some(1));
+    assert_eq!(job.agent_state.unwrap().follow_ups, 1);
+    let f = &audit_of_job(&h, 2, "follow_up").await[0];
+    assert_eq!(
+        (f["follows"].as_i64(), f["conversation"].as_i64()),
+        (Some(1), Some(1))
+    );
+    assert!(audit_of_job(&h, 2, "agent_start").await.is_empty());
+}
+
+#[tokio::test]
+async fn new_request_or_a_closed_window_starts_a_new_conversation() {
+    let h = harness_config(
+        &follow_up_config("worker_concurrency = 1", ""),
+        vec![
+            final_turn("Which light, kitchen or hall?"),
+            final_turn("Hall light on."),
+            final_turn("Which door?"),
+            final_turn("Kitchen light on."),
+        ],
+        None,
+        |home| vec![home],
+    )
+    .await;
+    queue_command(&h, "rec-1", "turn on the light").await;
+    tick(&h).await;
+    // A spoken "new request" inside the window.
+    queue_command(&h, "rec-2", "New request: turn on the hall light").await;
+    tick(&h).await;
+    let (text, n) = last_user_text(&h, 1);
+    assert_eq!(n, 1, "a new conversation");
+    assert!(!text.contains("Follow-up"));
+    let f = &audit_of_job(&h, 2, "follow_up_fallback").await[0];
+    assert_eq!(
+        (f["reason"].as_str(), f["previous"].as_i64()),
+        (Some("new_request"), Some(1))
+    );
+    assert_eq!(h.db.get_job(2).await.unwrap().unwrap().follows, None);
+
+    // A question whose window has closed by the time of the recording.
+    queue_command(&h, "rec-3", "open the door").await;
+    tick(&h).await;
+    sql(
+        &h,
+        "UPDATE jobs SET follow_up_until_ms = replied_at_ms - 1 WHERE id = 3",
+    );
+    queue_command(&h, "rec-4", "turn on the kitchen light").await;
+    tick(&h).await;
+    assert_eq!(last_user_text(&h, 3).1, 1, "a new conversation");
+    assert!(audit_of_job(&h, 4, "follow_up").await.is_empty());
+    assert!(audit_of_job(&h, 4, "follow_up_fallback").await.is_empty());
+    let notes = h.notes.take();
+    assert_eq!(notes.last().unwrap().body, "Kitchen light on.");
+}
+
+#[tokio::test]
+async fn an_unreadable_previous_conversation_runs_the_answer_as_a_new_request() {
+    let h = harness_config(
+        &follow_up_config("worker_concurrency = 1", ""),
+        vec![
+            final_turn("Which light, kitchen or hall?"),
+            final_turn("Which light do you mean?"),
+        ],
+        None,
+        |home| vec![home],
+    )
+    .await;
+    queue_command(&h, "rec-1", "turn on the light").await;
+    tick(&h).await;
+    sql(
+        &h,
+        "UPDATE jobs SET agent_state = '{\"model\": 5' WHERE id = 1",
+    );
+    queue_command(&h, "rec-2", "Kitchen").await;
+    tick(&h).await;
+    let job = h.db.get_job(2).await.unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Done);
+    assert_eq!(job.follows, None);
+    assert_eq!(last_user_text(&h, 1).1, 1);
+    let f = &audit_of_job(&h, 2, "follow_up_fallback").await[0];
+    assert_eq!(f["reason"], "unreadable");
+    let notes = h.notes.take();
+    assert!(
+        notes[1].body.starts_with("Which light do you mean?"),
+        "{notes:?}"
+    );
+}
+
+#[tokio::test]
+async fn two_answers_close_together_extend_the_conversation_one_after_the_other() {
+    let h = harness_config(
+        &follow_up_config("worker_concurrency = 2", ""),
+        vec![
+            final_turn("Which lights, kitchen or hall?"),
+            final_turn("Done."),
+            final_turn("Done as well."),
+        ],
+        None,
+        |home| vec![home],
+    )
+    .await;
+    queue_command(&h, "rec-1", "turn on the lights").await;
+    tick(&h).await;
+    queue_command(&h, "rec-2", "Kitchen").await;
+    queue_command(&h, "rec-3", "and the hall").await;
+    // Both are claimed at once; whichever links second waits for (or
+    // follows) the first.
+    tick(&h).await;
+    sql(
+        &h,
+        "UPDATE jobs SET next_attempt_at = 0 WHERE status = 'queued'",
+    );
+    tick(&h).await;
+    let seen = h.claude_seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert_eq!(seen[1]["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(seen[2]["messages"].as_array().unwrap().len(), 5);
+    let (b, c) = (
+        h.db.get_job(2).await.unwrap().unwrap(),
+        h.db.get_job(3).await.unwrap().unwrap(),
+    );
+    assert_eq!(b.status, JobStatus::Done);
+    assert_eq!(c.status, JobStatus::Done);
+    let mut follows = [b.follows.unwrap(), c.follows.unwrap()];
+    follows.sort();
+    // One continued the question, the other continued that answer.
+    assert!(follows == [1, 2] || follows == [1, 3], "{follows:?}");
+    assert_ne!(b.follows, c.follows);
+    for job in [2, 3] {
+        assert_eq!(job_row(&h, job).0, "done");
+    }
+}
+
+#[tokio::test]
+async fn a_waiting_follow_up_takes_no_slot_and_falls_back_when_its_conversation_fails() {
+    let h = harness_config(
+        &follow_up_config("worker_concurrency = 2\nattempt_timeout_secs = 2", ""),
+        vec![
+            final_turn("Which light, porch or hall?"),
+            final_turn("Noted."),
+            final_turn("Hall light on."),
+        ],
+        None,
+        |home| vec![home],
+    )
+    .await;
+    queue_command(&h, "rec-1", "turn on the light").await;
+    tick(&h).await;
+    h.notes.take();
+    // The first answer's model request never returns.
+    hang_requests_containing(&h, "the porch one").await;
+    queue_command(&h, "rec-2", "the porch one").await;
+    queue_command(&h, "rec-3", "and the hall too").await;
+    queue_on(&h, "rec-4", "single-click-hold", "note to self: buy stamps").await;
+    tick(&h).await;
+    // The capture-gesture job ran while the second answer waited.
+    let notes = h.notes.take();
+    assert!(notes.iter().any(|n| n.body == "Noted."), "{notes:?}");
+    assert_eq!(job_row(&h, 4).0, "done");
+    let waiting = h.db.get_job(3).await.unwrap().unwrap();
+    assert_eq!(waiting.status, JobStatus::Queued);
+    assert_eq!(waiting.follows, None);
+    assert_eq!(waiting.attempts, 0, "waiting is not an attempt");
+    assert!(
+        !h.claude_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b.to_string().contains("and the hall too")),
+        "the waiting answer reached the model"
+    );
+    // The first answer gives up: the second runs on its own.
+    sql(&h, "UPDATE jobs SET status = 'failed' WHERE id = 2");
+    sql(&h, "UPDATE jobs SET next_attempt_at = 0 WHERE id = 3");
+    tick(&h).await;
+    let job = h.db.get_job(3).await.unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Done);
+    assert_eq!(job.follows, None);
+    let f = &audit_of_job(&h, 3, "follow_up_fallback").await[0];
+    assert_eq!(
+        (f["reason"].as_str(), f["previous"].as_i64()),
+        (Some("previous_failed"), Some(2))
+    );
+    let (text, n) = last_user_text(&h, 2);
+    assert_eq!(n, 1);
+    assert!(text.contains("and the hall too"));
+}
+
+#[tokio::test]
+async fn follow_ups_are_off_by_default_and_never_continue_captures() {
+    // Off: an answer is a new request, and no window is mentioned.
+    let h = harness_config(
+        &config_agent("worker_concurrency = 1"),
+        vec![final_turn("Which light?"), final_turn("Which light?")],
+        None,
+        |home| vec![home],
+    )
+    .await;
+    queue_command(&h, "rec-1", "turn on the light").await;
+    tick(&h).await;
+    queue_command(&h, "rec-2", "Kitchen").await;
+    tick(&h).await;
+    let notes = h.notes.take();
+    assert!(notes.iter().all(|n| n.body == "Which light?"), "{notes:?}");
+    assert_eq!(last_user_text(&h, 1).1, 1);
+
+    // A profile with `require` opens no window and is never continued.
+    let config = follow_up_config(
+        "worker_concurrency = 1",
+        "[profiles.capture.require]\ntool = \"home/set_light\"",
+    );
+    let h = harness_config(
+        &config,
+        vec![
+            tool_use_turn(
+                "toolu_1",
+                "home__set_light",
+                json!({"name": "desk", "on": true}),
+            ),
+            final_turn("Saved. Anything else?"),
+            final_turn("Saved too."),
+        ],
+        None,
+        |home| vec![home],
+    )
+    .await;
+    queue_on(&h, "rec-1", "single-click-hold", "desk lamp").await;
+    tick(&h).await;
+    let notes = h.notes.take();
+    assert_eq!(notes[0].body, "Saved. Anything else?");
+    assert!(audit_of_job(&h, 1, "follow_up_window").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_code_in_a_follow_up_is_stripped_and_authorises_only_that_job() {
+    let config = alarm_config("", "[agent.follow_up]\nenabled = true");
+    let a = alarm_harness(
+        &config,
+        vec![
+            final_turn("Which alarm, the house or the garage?"),
+            disarm("toolu_1", HOUSE),
+            final_turn("The house alarm is disarmed."),
+        ],
+        None,
+    )
+    .await;
+    let h = &a.h;
+    send_command(h, "rec-1", Some("Disarm the alarm")).await;
+    tick(h).await;
+    send_command(
+        h,
+        "rec-2",
+        Some("The house one, authorisation code Delta Beta 5"),
+    )
+    .await;
+    tick(h).await;
+
+    assert_eq!(
+        *a.ha_calls.lock().unwrap(),
+        vec![format!("alarm_control_panel.alarm_disarm {HOUSE}")]
+    );
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 2, "no Approve/Deny: {notes:?}");
+    assert!(
+        notes[1]
+            .body
+            .starts_with("The house alarm is disarmed.\n\nAuthorised by code:"),
+        "{}",
+        notes[1].body
+    );
+    let (text, _) = last_user_text(h, 1);
+    assert!(text.contains("[authorisation code accepted]"), "{text}");
+    assert_eq!(h.db.get_job(2).await.unwrap().unwrap().follows, Some(1));
+    for body in h.claude_seen.lock().unwrap().iter() {
+        assert_no_code("model request", &body.to_string());
+    }
+    for n in &notes {
+        assert_no_code("notification", &n.body);
+    }
+    assert_no_code("database", &database_dump(h));
+}

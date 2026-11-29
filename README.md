@@ -60,6 +60,9 @@ Docker Compose.
    makes a job a success ([capture reliability](#capture-reliability)): then
    the model's word is not enough, and a note that was not saved is never
    reported as added.
+6. **Follow-ups** (optional). When a reply asks you something, a recording
+   made soon after it continues that conversation instead of starting a new
+   one ([follow-ups](#follow-ups)).
 
 Jobs are durable: a restart, a sleeping Mac, an API outage or a pending
 confirmation all resume from the last saved step.
@@ -344,6 +347,12 @@ Each can also be given as `<NAME>_FILE` pointing at a file.
 | `agent.max_tool_result_chars` | `20000` | tool output truncation |
 | `agent.attempt_timeout_secs` | `900` | wall-clock limit for one attempt at a job; an attempt that runs over is retried with back-off until the job's max age |
 | `agent.worker_concurrency` | `2` | jobs processed at once (1-16), so one slow or stuck job does not hold up the queue; with more than 1, jobs can finish out of order |
+| `agent.follow_up.enabled` | `false` | a recording soon after a reply continues that conversation ([follow-ups](#follow-ups)) |
+| `agent.follow_up.window_secs` | `180` | how long after a reply a recording (by its recording time) counts as a follow-up (1-3600) |
+| `agent.follow_up.same_profile_only` | `true` | only a recording routed to the same profile continues it; `false`: any profile without `require`, running with the original profile |
+| `agent.follow_up.after` | `question` | `question`: only replies that ask something open the window; `any`: every reply does |
+| `agent.follow_up.max_follow_ups` | `5` | follow-ups per conversation (1-20) |
+| `agent.follow_up.new_request_phrases` | `["new request", "start over", "new conversation"]` | a recording starting with one of these starts a new conversation |
 | `retention.audio_days` | `30` | delete recordings after this (0 keeps them) |
 | `alerts.enabled` | `true` | send operational alerts (they are always logged and on `/healthz`, `/metrics`) |
 | `alerts.ntfy_topic` | `notify.ntfy.topic` | separate ntfy topic for alerts (same server and token) |
@@ -520,6 +529,67 @@ A string that is exactly `{{result:/pointer}}` takes that value with its
 type; a pointer the plan does not have fails the fallback. Profiles without
 `require` behave exactly as before, and so do jobs started before it was
 added.
+
+## Follow-ups
+
+Without follow-ups every recording starts a new conversation, so when the
+model asks "Which board, Inbox or Shopping?" the answer arrives with no
+context. With them, the answer continues the conversation that asked:
+
+```toml
+[agent.follow_up]
+enabled = true
+window_secs = 180          # how long after the reply a recording counts as a follow-up
+same_profile_only = true   # only the same gesture's profile continues it
+after = "question"         # or "any": every reply waits for a follow-up
+max_follow_ups = 5
+new_request_phrases = ["new request", "start over", "new conversation"]
+```
+
+* A reply that ends the job (not an Approve/Deny request) and asks a
+  question opens a window of `window_secs`; the notification says so:
+  `(Waiting for your answer until 14:05.)`. With `after = "any"` every reply
+  opens one, without the note.
+* A recording made inside the window (by its recording time) is appended to
+  that job's stored conversation as a new user turn, saying it is a
+  follow-up. The original provider, model, effort, system prompt and frozen
+  tool list are kept; the tool policies, profile allow-list and approval mode
+  are the original profile's. With `same_profile_only = false` a recording
+  on another gesture continues it too, and runs as the original profile.
+  The follow-up is its own job: its own transcript, audit trail, attempts,
+  `max_iterations` and `job_max_age_secs`, and its reply opens the next
+  window.
+* Only the latest reply (of the profiles the recording may continue)
+  counts: a reply without a window (a plain "Done.")
+  closes earlier ones. A recording that starts with one of
+  `new_request_phrases` ("New request: add milk to Shopping") starts a new
+  conversation.
+* A conversation takes at most `max_follow_ups` follow-ups; the last one
+  opens no window.
+* Two recordings close together never both extend the same job: linking a
+  recording to a conversation is one database transaction, and a recording
+  whose conversation's latest job is still queued or running goes back to
+  the queue for two seconds at a time, without holding a worker slot, then
+  continues after it. It waits at most `window_secs` +
+  `attempt_timeout_secs` (and never past its own max age).
+* Anything that stops a continuation runs the recording as a new request,
+  never failing it: the earlier conversation cannot be read, its job failed,
+  it is waiting for Approve/Deny, it has had `max_follow_ups`, the wait ran
+  out, or a database error.
+* Spoken authorisation codes work as for any recording: the follow-up's
+  transcript is checked and stripped before the model sees it, and only a
+  code spoken in the follow-up itself authorises its `code` calls.
+* Approve/Deny stay on ntfy: a recording never answers a confirmation
+  request, and a conversation waiting for one is not continued.
+* Captures (profiles with `require`) are never continued and never
+  continue a conversation: each one saves its whole transcript as a new
+  note.
+
+Profile prompts that ask "rather than guess" (as `config.example.toml`'s
+command profile does) work well with follow-ups. The window, continuations
+and fallbacks are audited (`follow_up_window`, `follow_up`,
+`follow_up_fallback`) and counted (`ringmaster_follow_ups_total`,
+`ringmaster_follow_up_fallbacks_total{reason}`).
 
 ## Cloudflare Tunnel and Access
 
@@ -1051,7 +1121,13 @@ as `ringmaster_llm_requests_total{provider="classifier",status}`, and for
 spoken codes `ringmaster_auth_code_failures_total` and
 `ringmaster_auth_code_lockouts_total`, and for the capture guarantee
 `ringmaster_captures_total{outcome}` (`verified`, `unverified`, then
-`fallback` or `not_saved`).
+`fallback` or `not_saved`), and for follow-ups
+`ringmaster_follow_ups_total` (recordings that continued a conversation)
+and `ringmaster_follow_up_fallbacks_total{reason}` (recordings inside a
+window that ran as a new request: `new_request`, `awaiting_confirmation`,
+`previous_failed`, `unreadable`, `unusable`, `profile`, `limit`,
+`waited_too_long`, `error`). A follow-up waiting for its conversation is
+not counted in `ringmaster_jobs_total`.
 
 Health gauges (refreshed by the watchdog and on every scrape):
 `ringmaster_db_healthy` (0/1), `ringmaster_db_errors_total{class}`,
@@ -1153,8 +1229,15 @@ counted: names and counts, never the words), `auth_code_lockout`,
 classifier's or judge's judgements) / `_answered` / `_decision`,
 `shadow_comparison` (your decision against what the classifier or judge
 would have done, with `backend`),
+`follow_up_window` (a reply that waits for a follow-up: `until_ms`,
+whether it asked a question), `follow_up` (on the follow-up's job: the job
+it `follows`, the `conversation`'s first job, `follow_ups` so far),
+`follow_up_fallback` (a recording inside a window that ran as a new
+request: the `previous` job and the `reason`),
 `retry_scheduled`, `job_finished` / `job_failed`, and `job_quarantined` for
-a queued job that could no longer be read.
+a queued job that could no longer be read. `jobs.follows`,
+`jobs.conversation`, `jobs.replied_at_ms` and `jobs.follow_up_until_ms`
+link follow-ups to their conversations.
 
 The image has no shell; copy the database out to query it:
 
@@ -1180,6 +1263,11 @@ docker compose cp ringmaster:/data/ringmaster.db /tmp/ && sqlite3 /tmp/ringmaste
 * With `worker_concurrency` above 1, two commands spoken close together may
   run at the same time and finish in either order. Set it to 1 for strict
   order; a stuck job then delays the rest by up to `attempt_timeout_secs`.
+* A follow-up runs with the tools of the conversation it continues. With
+  `agent.follow_up.same_profile_only = false`, a gesture whose profile has
+  fewer tools can therefore continue a conversation of one with more; keep
+  the default if your profiles are a safety boundary. Policies, Approve/Deny
+  and spoken codes apply to every follow-up as to any request.
 * The transcript is untrusted input. The capture profile only has Deck
   tools, so even "unlock the door" said in capture mode becomes a card.
 * With `require`, a capture never reports a success Ringmaster could not

@@ -337,6 +337,23 @@ async fn run(cli: Cli) -> ExitCode {
                         a.lockout_secs
                     );
                 }
+                let f = &c.agent.follow_up;
+                if f.enabled {
+                    println!(
+                        "  follow-ups: within {} s of {}, {}; up to {} per conversation",
+                        f.window_secs,
+                        match f.after {
+                            ringmaster::config::FollowUpAfter::Question => "a question",
+                            ringmaster::config::FollowUpAfter::Any => "any reply",
+                        },
+                        if f.same_profile_only {
+                            "same profile only"
+                        } else {
+                            "any profile without require"
+                        },
+                        f.max_follow_ups
+                    );
+                }
                 ExitCode::SUCCESS
             }
             Err(e) => {
