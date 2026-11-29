@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.17](https://github.com/lazzurs/ringmaster/compare/v0.1.16...v0.1.17) (2026-11-29)
+
+
+### Features
+
+* choose the profile by a spoken keyword ([#48](https://github.com/lazzurs/ringmaster/issues/48)) ([81120aa](https://github.com/lazzurs/ringmaster/commit/81120aa9ffe70ae4ba54416266f033545fc946a8)), closes [#38](https://github.com/lazzurs/ringmaster/issues/38)
+
 ## [0.1.16](https://github.com/lazzurs/ringmaster/compare/v0.1.15...v0.1.16) (2026-11-29)
 
 
