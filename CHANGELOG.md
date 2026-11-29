@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.16](https://github.com/lazzurs/ringmaster/compare/v0.1.15...v0.1.16) (2026-11-29)
+
+
+### Features
+
+* scheduled briefs with read-only tools ([#46](https://github.com/lazzurs/ringmaster/issues/46)) ([10b0522](https://github.com/lazzurs/ringmaster/commit/10b0522a0674d106ff163e8a7555c03f5d65b1fe)), closes [#37](https://github.com/lazzurs/ringmaster/issues/37)
+
 ## [0.1.15](https://github.com/lazzurs/ringmaster/compare/v0.1.14...v0.1.15) (2026-11-29)
 
 
