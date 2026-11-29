@@ -692,9 +692,9 @@ mod tests {
     #[test]
     fn base_url_with_v1_is_accepted() {
         let mut cfg = Config::from_toml("").unwrap();
-        cfg.llm.ollama.base_url = Some("http://mac.lan:11434/".into());
+        cfg.llm.ollama.base_url = Some("http://mac.local:11434/".into());
         let a = ChatCompletions::new(&cfg.provider_settings(Provider::Ollama), None).unwrap();
-        assert_eq!(a.url, "http://mac.lan:11434/api/chat");
+        assert_eq!(a.url, "http://mac.local:11434/api/chat");
         cfg.llm.openrouter.base_url = Some("https://openrouter.ai/api/v1".into());
         let a = ChatCompletions::new(&cfg.provider_settings(Provider::OpenRouter), None).unwrap();
         assert_eq!(a.url, "https://openrouter.ai/api/v1/chat/completions");

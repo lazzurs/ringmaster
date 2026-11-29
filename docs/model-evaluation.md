@@ -246,7 +246,7 @@ one). To evaluate your own profile wording, copy `eval/cases` and edit
 ## Worked example: one hosted model, two local ones
 
 Say commands run on Claude today and you want to know whether a model on the
-Mac mini could take over capture, or even commands.
+Mac on your network could take over capture, or even commands.
 
 1. A config with both providers (`eval.toml`):
 
@@ -255,7 +255,7 @@ Mac mini could take over capture, or even commands.
    effort = "low"
 
    [llm.ollama]
-   base_url = "http://mac-mini.lan:11434"
+   base_url = "http://mac.local:11434"
    num_ctx = 16384          # larger than the biggest prompt: see below
    effort = "none"          # no thinking: compare like with like first
    request_timeout_secs = 600

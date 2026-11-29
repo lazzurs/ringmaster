@@ -73,6 +73,7 @@ outages and pending confirmations resume where they stopped.
 | `docs/model-evaluation.md` | user guide for `ringmaster eval` | eval docs |
 | `tests/pipeline.rs` | end-to-end tests: signed webhook to notification, real rmcp server, wiremock model APIs | any behaviour change |
 | `tests/fixtures/tone-1s.m4a` | real AAC-LC recording for decoder tests | |
+| `tests/public_repo.rs` | no private addresses or personal home directories in tracked files (invariant 20) | the public-repo check |
 | `deploy/docker-compose.example.yml` | reference deployment (ringmaster, cloudflared, MCP servers on an internal network) | deployment changes |
 | `docs/mac-transcription.md` | whisper.cpp setup on the Mac | STT setup |
 | `docs/mac-shieldstral.md` | llama.cpp `llama-server` with Shieldstral on the Mac | classifier setup |
@@ -597,6 +598,29 @@ outages and pending confirmations resume where they stopped.
     - Tests: `src/keywords.rs`, the keyword tests at the end of
       `tests/pipeline.rs`, `keyword_cases_run_as_the_profile_their_keyword_chooses`
       in `tests/eval.rs`.
+
+20. **The repository is public and generic: no personal or
+    deployment-specific data in anything tracked** (code, tests, fixtures,
+    eval cases, docs, examples, config files, commit messages and PR text).
+    - Never commit real Home Assistant entity ids, device or area names,
+      host names, domains, IP addresses, user names, home directories,
+      ids from someone's services (boards, stacks, cards, calendars),
+      tokens, people's names, locations or time zones taken from a real
+      setup, or product names that describe one person's installation.
+    - Use neutral placeholders: documentation addresses (`192.0.2.x`,
+      `198.51.100.x`, `203.0.113.x`, RFC 5737) or host names like
+      `mac.local`; `example.com`/`.test` domains; `/Users/you/...`; user
+      `alice`; entities like `alarm_control_panel.house`; small
+      illustrative ids (`stackId = 7`); a neutral zone (`Europe/Lisbon`).
+    - Examples teach reusable patterns (deny one panel, allow only named
+      ones, a code for disarming), not one person's config. When an example
+      starts from a real config, generalise it first; when a test needs a
+      realistic value, invent one.
+    - `tests/public_repo.rs` fails CI on private (RFC 1918) IPv4 addresses
+      and on home directories other than `/Users/you/` or `/home/you/` in
+      tracked files (`CHANGELOG.md` and `LICENSE` aside). Its allow-list
+      (`PRIVATE_IPV4_ALLOWED`) stays tiny, with a reason per entry. It only
+      catches those shapes; everything else is on review.
 
 Other behaviour to keep: `GET /confirm/*` never changes state; confirmation
 tokens are 256-bit, stored hashed (`hash_token`), single use, and expire after

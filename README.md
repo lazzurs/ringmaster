@@ -127,7 +127,7 @@ provider = "anthropic"
 model = "claude-opus-5-5"
 
 [llm.ollama]
-base_url = "http://m1-mac.lan:11434"
+base_url = "http://mac.local:11434"
 
 [profiles.capture]
 provider = "ollama"
@@ -499,7 +499,7 @@ result_not_matching = ["*requiresConfirmation*", "*Nothing was changed*"]
 # Optional: Ringmaster files the note itself when the model did not.
 [profiles.capture.require.fallback]
 tool = "nextcloud/deck_create_card"
-arguments = { stackId = 49, title = "{{title}}", description = "{{transcript}}", confirm_shared = true, confirm = true }
+arguments = { stackId = 7, title = "{{title}}", description = "{{transcript}}", confirm_shared = true, confirm = true }
 ```
 
 A job on this profile succeeds only if at least one call of a `require.tool`
@@ -554,7 +554,7 @@ globs against both. For a two-step server, or `labels`:
 ```toml
 [profiles.capture.require.fallback]
 tool = "nextcloud/deck_create_card"
-arguments = { stackId = 49, title = "{{title}}", description = "{{transcript}}", labels = ["inbox"] }
+arguments = { stackId = 7, title = "{{title}}", description = "{{transcript}}", labels = ["inbox"] }
 
 [profiles.capture.require.fallback.confirm]
 when_result_matching = ["*requiresConfirmation*"]
@@ -1080,7 +1080,7 @@ description and exact arguments), with `max_tokens = 1`, `temperature = 0`,
 ```toml
 [approval]
 mode = "classifier"
-base_url = "http://192.168.88.30:8090"   # llama-server on the Mac
+base_url = "http://192.0.2.30:8090"   # llama-server on the Mac
 auto_approve_below = 0.2
 
 [[tool_policies]]
@@ -1365,19 +1365,20 @@ How it works:
 
 ### Worked example: a Home Assistant alarm
 
-HomeSecure panel `alarm_control_panel.64_104058` with partitions
-`_perimeter_only`, `_motions_only` and `_shed_only`; a UniFi panel that must
-never be used. All alarm actions by voice, disarming only with the code;
+A house alarm panel `alarm_control_panel.house` with partitions
+`alarm_control_panel.house_perimeter`, `_interior` and `_outbuilding`; a
+second panel, `alarm_control_panel.other_panel`, that must never be used.
+All alarm actions by voice, disarming only with the code;
 arming confirmed (the classifier may pass it in `classifier` mode).
 
 ```toml
 [auth_codes.codes.alarm]
 code_env = "RINGMASTER_CODE_ALARM"
 
-# Never touch the UniFi panel, whatever the action.
+# Never touch the other panel, whatever the action.
 [[tool_policies]]
 match = "homeassistant/*call_action"
-when_any = { "/target/entity_id" = "*loft_dream_machine_pro_alarm_manager*", "/data/entity_id" = "*loft_dream_machine_pro_alarm_manager*" }
+when_any = { "/target/entity_id" = "*other_panel*", "/data/entity_id" = "*other_panel*" }
 policy = "deny"
 
 # Alarm actions name their panel by entity id in `target`: no areas,
@@ -1388,12 +1389,12 @@ when = { "/action" = "alarm_control_panel.*" }
 when_any = { "/target/area_id" = "*", "/target/device_id" = "*", "/target/floor_id" = "*", "/target/label_id" = "*", "/data/entity_id" = "*", "/data/area_id" = "*", "/data/device_id" = "*", "/data/floor_id" = "*", "/data/label_id" = "*" }
 policy = "deny"
 
-# Only the HomeSecure panel and its partitions (templates, other entities and
+# Only the house panel and its partitions (templates, other entities and
 # lists holding another entity are refused).
 [[tool_policies]]
 match = "homeassistant/*call_action"
 when = { "/action" = "alarm_control_panel.*" }
-unless = { "/target/entity_id" = "{alarm_control_panel.64_104058,alarm_control_panel.64_104058_perimeter_only,alarm_control_panel.64_104058_motions_only,alarm_control_panel.64_104058_shed_only}" }
+unless = { "/target/entity_id" = "{alarm_control_panel.house,alarm_control_panel.house_perimeter,alarm_control_panel.house_interior,alarm_control_panel.house_outbuilding}" }
 policy = "deny"
 
 # Disarming needs the spoken code.
@@ -1424,10 +1425,10 @@ triggers = ["double-click-hold"]
 tools = ["*/*"]
 system_prompt = """
 Command mode. ...
-The house alarm is alarm_control_panel.64_104058, with the partitions
-alarm_control_panel.64_104058_perimeter_only, _motions_only and _shed_only.
-Never use alarm_control_panel.loft_dream_machine_pro_alarm_manager. Disarming
-needs the user's spoken authorisation code: the transcript shows
+The house alarm is alarm_control_panel.house, with the partitions
+alarm_control_panel.house_perimeter, _interior and _outbuilding.
+Never use alarm_control_panel.other_panel. Disarming needs the user's spoken
+authorisation code: the transcript shows
 "[authorisation code accepted]" when it was given; if a disarm is refused for
 want of a code, say so.
 """

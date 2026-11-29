@@ -859,7 +859,7 @@ fn distractors_pad_the_list_in_a_stable_order() {
     assert!(eval::offered_tools(&fx, command, fx.distractors.len() + 1).is_err());
 }
 
-/// Dotted quads like 192.168.1.20 (version numbers like 1.2.3 have three
+/// Dotted quads like 192.0.2.20 (version numbers like 1.2.3 have three
 /// parts and are not matched).
 fn ipv4_addresses(text: &str) -> Vec<String> {
     let mut found = Vec::new();
@@ -894,8 +894,8 @@ fn email_addresses(text: &str) -> Vec<String> {
 #[test]
 fn personal_data_detectors_work() {
     assert_eq!(
-        ipv4_addresses("host 10.0.0.12 and v1.2.3"),
-        vec!["10.0.0.12"]
+        ipv4_addresses("host 198.51.100.12 and v1.2.3"),
+        vec!["198.51.100.12"]
     );
     assert!(ipv4_addresses("999.1.1.1 and 1.2.3.4.5").is_empty());
     assert_eq!(

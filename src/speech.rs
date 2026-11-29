@@ -400,7 +400,7 @@ mod tests {
 
     fn config(extra: &str) -> Config {
         Config::from_toml(&format!(
-            "[agent]\ntimezone = \"Europe/Dublin\"\n\
+            "[agent]\ntimezone = \"Europe/Lisbon\"\n\
              [profiles.command]\ntriggers = [\"t\"]\nsystem_prompt = \"x\"\n\
              [reply.speech]\nenabled = true\ntts_entity = \"tts.example\"\n\
              media_player = \"media_player.kitchen\"\n{extra}"
@@ -412,7 +412,7 @@ mod tests {
         local
             .parse::<jiff::civil::DateTime>()
             .unwrap()
-            .in_tz("Europe/Dublin")
+            .in_tz("Europe/Lisbon")
             .unwrap()
             .timestamp()
             .as_second()
@@ -421,7 +421,7 @@ mod tests {
     #[test]
     fn quiet_hours_cross_midnight_in_the_agent_timezone() {
         let c = config("quiet_hours = \"22:30-07:30\"\n");
-        // Summer time: Dublin is UTC+1.
+        // Summer time: Lisbon is UTC+1.
         assert!(in_quiet_hours(&c, at("2026-07-01T23:00")));
         assert!(in_quiet_hours(&c, at("2026-07-01T07:29")));
         assert!(!in_quiet_hours(&c, at("2026-07-01T07:30")));

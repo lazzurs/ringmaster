@@ -431,9 +431,9 @@ mod tests {
     }
 
     const CALL: &str = "homeassistant/homeassistant__call_action";
-    const UNIFI: &str = "alarm_control_panel.loft_dream_machine_pro_alarm_manager";
-    const HOMESECURE: &str = "{alarm_control_panel.64_104058,alarm_control_panel.64_104058_perimeter_only,\
-alarm_control_panel.64_104058_motions_only,alarm_control_panel.64_104058_shed_only}";
+    const OTHER_PANEL: &str = "alarm_control_panel.other_panel";
+    const HOUSE_PANELS: &str = "{alarm_control_panel.house,alarm_control_panel.house_perimeter,\
+alarm_control_panel.house_interior,alarm_control_panel.house_outbuilding}";
 
     #[test]
     fn conditions_use_json_pointers_into_nested_arguments() {
@@ -443,22 +443,22 @@ alarm_control_panel.64_104058_motions_only,alarm_control_panel.64_104058_shed_on
                 Policy::Ask,
                 &[
                     ("/action", "alarm_control_panel.alarm_disarm"),
-                    ("/target/entity_id", "alarm_control_panel.64_104058*"),
+                    ("/target/entity_id", "alarm_control_panel.house*"),
                 ],
             ),
             rule("homeassistant/*", Policy::Allow),
         ])
         .unwrap();
         let disarm = json!({"action": "alarm_control_panel.alarm_disarm",
-                            "target": {"entity_id": "alarm_control_panel.64_104058"}});
+                            "target": {"entity_id": "alarm_control_panel.house"}});
         assert_eq!(p.policy_for(CALL, &disarm), Policy::Ask);
         // Case does not matter (Home Assistant lowercases both).
         let shouty = json!({"action": "Alarm_Control_Panel.Alarm_Disarm",
-                            "target": {"entity_id": "ALARM_CONTROL_PANEL.64_104058"}});
+                            "target": {"entity_id": "ALARM_CONTROL_PANEL.HOUSE"}});
         assert_eq!(p.policy_for(CALL, &shouty), Policy::Ask);
         // Every `when` must match.
         let arm = json!({"action": "alarm_control_panel.alarm_arm_away",
-                         "target": {"entity_id": "alarm_control_panel.64_104058"}});
+                         "target": {"entity_id": "alarm_control_panel.house"}});
         assert_eq!(p.policy_for(CALL, &arm), Policy::Allow);
         // A pointer that is not there does not match.
         let no_target = json!({"action": "alarm_control_panel.alarm_disarm"});
@@ -474,20 +474,20 @@ alarm_control_panel.64_104058_motions_only,alarm_control_panel.64_104058_shed_on
             when(
                 CALL,
                 Policy::Deny,
-                &[("/target/entity_id", &format!("*{UNIFI}*"))],
+                &[("/target/entity_id", &format!("*{OTHER_PANEL}*"))],
             ),
             rule(CALL, Policy::Allow),
         ])
         .unwrap();
-        let both = json!({"target": {"entity_id": ["alarm_control_panel.64_104058", UNIFI]}});
+        let both = json!({"target": {"entity_id": ["alarm_control_panel.house", OTHER_PANEL]}});
         assert_eq!(p.policy_for(CALL, &both), Policy::Deny);
-        let one = json!({"target": {"entity_id": ["alarm_control_panel.64_104058"]}});
+        let one = json!({"target": {"entity_id": ["alarm_control_panel.house"]}});
         assert_eq!(p.policy_for(CALL, &one), Policy::Allow);
         // Home Assistant also takes a comma-separated string.
-        let csv = json!({"target": {"entity_id": format!("light.x, {UNIFI}")}});
+        let csv = json!({"target": {"entity_id": format!("light.x, {OTHER_PANEL}")}});
         assert_eq!(p.policy_for(CALL, &csv), Policy::Deny);
         // Objects never match.
-        let obj = json!({"target": {"entity_id": {"x": UNIFI}}});
+        let obj = json!({"target": {"entity_id": {"x": OTHER_PANEL}}});
         assert_eq!(p.policy_for(CALL, &obj), Policy::Allow);
     }
 
@@ -523,14 +523,16 @@ alarm_control_panel.64_104058_motions_only,alarm_control_panel.64_104058_shed_on
 
     #[test]
     fn first_match_wins_with_conditions_and_when_any_and_unless() {
-        let mut unifi_anywhere = rule(CALL, Policy::Deny);
-        unifi_anywhere.when_any = [
-            ("/target/entity_id".to_string(), format!("*{UNIFI}*")),
-            ("/data/entity_id".to_string(), format!("*{UNIFI}*")),
+        let mut other_panel_anywhere = rule(CALL, Policy::Deny);
+        other_panel_anywhere.when_any = [
+            ("/target/entity_id".to_string(), format!("*{OTHER_PANEL}*")),
+            ("/data/entity_id".to_string(), format!("*{OTHER_PANEL}*")),
         ]
         .into();
-        let mut only_homesecure = when(CALL, Policy::Deny, &[("/action", "alarm_control_panel.*")]);
-        only_homesecure.unless = [("/target/entity_id".to_string(), HOMESECURE.to_string())].into();
+        let mut only_house_panels =
+            when(CALL, Policy::Deny, &[("/action", "alarm_control_panel.*")]);
+        only_house_panels.unless =
+            [("/target/entity_id".to_string(), HOUSE_PANELS.to_string())].into();
         let mut disarm = when(
             CALL,
             Policy::Code,
@@ -538,8 +540,8 @@ alarm_control_panel.64_104058_motions_only,alarm_control_panel.64_104058_shed_on
         );
         disarm.code = Some("alarm".into());
         let p = Policies::new(&[
-            unifi_anywhere,
-            only_homesecure,
+            other_panel_anywhere,
+            only_house_panels,
             disarm,
             when(
                 CALL,
@@ -551,19 +553,22 @@ alarm_control_panel.64_104058_motions_only,alarm_control_panel.64_104058_shed_on
         .unwrap();
         let call = |action: &str, target: Value| json!({"action": action, "target": target});
         let d = "alarm_control_panel.alarm_disarm";
-        // The UniFi panel is refused before the code rule is reached.
+        // The other panel is refused before the code rule is reached.
         assert_eq!(
-            p.policy_for(CALL, &call(d, json!({"entity_id": UNIFI}))),
+            p.policy_for(CALL, &call(d, json!({"entity_id": OTHER_PANEL}))),
             Policy::Deny
         );
         assert_eq!(
-            p.policy_for(CALL, &json!({"action": d, "data": {"entity_id": UNIFI}})),
+            p.policy_for(
+                CALL,
+                &json!({"action": d, "data": {"entity_id": OTHER_PANEL}})
+            ),
             Policy::Deny
         );
-        // Anything but the HomeSecure entities is refused, a missing or
+        // Anything but the house panel entities is refused, a missing or
         // templated entity included.
         assert_eq!(
-            p.policy_for(CALL, &call(d, json!({"area_id": "loft"}))),
+            p.policy_for(CALL, &call(d, json!({"area_id": "upstairs"}))),
             Policy::Deny
         );
         assert_eq!(
@@ -576,7 +581,10 @@ alarm_control_panel.64_104058_motions_only,alarm_control_panel.64_104058_shed_on
         assert_eq!(
             p.policy_for(
                 CALL,
-                &call(d, json!({"entity_id": ["alarm_control_panel.64_104058", "alarm_control_panel.other"]}))
+                &call(
+                    d,
+                    json!({"entity_id": ["alarm_control_panel.house", "alarm_control_panel.spare"]})
+                )
             ),
             Policy::Deny
         );
@@ -584,7 +592,7 @@ alarm_control_panel.64_104058_motions_only,alarm_control_panel.64_104058_shed_on
             CALL,
             &call(
                 d,
-                json!({"entity_id": "alarm_control_panel.64_104058_shed_only"}),
+                json!({"entity_id": "alarm_control_panel.house_outbuilding"}),
             ),
         );
         assert_eq!(m.policy, Policy::Code);
@@ -596,7 +604,7 @@ alarm_control_panel.64_104058_motions_only,alarm_control_panel.64_104058_shed_on
                 CALL,
                 &call(
                     "alarm_control_panel.alarm_arm_away",
-                    json!({"entity_id": "alarm_control_panel.64_104058"})
+                    json!({"entity_id": "alarm_control_panel.house"})
                 )
             ),
             Policy::Confirm
