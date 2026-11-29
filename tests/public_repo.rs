@@ -39,8 +39,8 @@ fn tracked_files(root: &Path) -> Option<Vec<String>> {
     )
 }
 
-/// Dotted quads in RFC 1918 ranges: 10.0.0.0/8, 172.16.0.0/12 and
-/// 192.168.0.0/16.
+/// Dotted quads in the RFC 1918 ranges (10/8, 172.16/12 and 192.168/16;
+/// written short here so this file passes its own check).
 fn private_ipv4_addresses(text: &str) -> Vec<String> {
     let mut found = Vec::new();
     for word in text.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
@@ -106,7 +106,10 @@ fn detectors_work() {
     let other = format!("~ and /{}/{}/src", "home", "other.name");
     assert_eq!(
         personal_home_paths(&format!("{someone} {other}")),
-        vec!["/Users/someone/", "/home/other.name/"]
+        vec![
+            format!("/{}/someone/", "Users"),
+            format!("/{}/other.name/", "home")
+        ]
     );
     assert!(
         personal_home_paths("/Users/you/models /home/you/x /Users/<user>/ /home/ $HOME").is_empty()
