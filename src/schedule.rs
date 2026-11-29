@@ -493,9 +493,9 @@ pub fn note_text(notes: &[Note], now: i64, tz: &TimeZone) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// Sunday 29 November 2026, 16:40 in Dublin (UTC+0 in winter).
+    /// Sunday 29 November 2026, 16:40 in Lisbon (UTC+0 in winter).
     fn now() -> Zoned {
-        "2026-11-29T16:40:00[Europe/Dublin]".parse().unwrap()
+        "2026-11-29T16:40:00[Europe/Lisbon]".parse().unwrap()
     }
 
     fn args(v: Value) -> Map<String, Value> {
@@ -505,7 +505,7 @@ mod tests {
     fn local(ts: i64) -> String {
         Timestamp::from_second(ts)
             .unwrap()
-            .to_zoned_datetime(zone("Europe/Dublin"))
+            .to_zoned_datetime(zone("Europe/Lisbon"))
             .strftime("%Y-%m-%d %H:%M:%S")
             .to_string()
     }
@@ -586,21 +586,21 @@ mod tests {
 
     #[test]
     fn times_are_resolved_in_the_zone_across_dst() {
-        // The night the clocks go back in Dublin: 01:30 happens twice;
+        // The night the clocks go back in Lisbon: 01:30 happens twice;
         // a delay counts real time.
-        let n: Zoned = "2026-10-25T00:30:00[Europe/Dublin]".parse().unwrap();
+        let n: Zoned = "2026-10-25T00:30:00[Europe/Lisbon]".parse().unwrap();
         let due = due_time(&args(json!({"in": "2h"})), &n, 30).unwrap();
         assert_eq!(due - n.timestamp().as_second(), 7200);
         assert_eq!(local(due), "2026-10-25 01:30:00");
         // A clock time that does not exist (spring forward) still
         // resolves to one moment.
-        let n: Zoned = "2026-03-29T00:30:00[Europe/Dublin]".parse().unwrap();
+        let n: Zoned = "2026-03-29T00:30:00[Europe/Lisbon]".parse().unwrap();
         assert!(due_time(&args(json!({"at": "01:30"})), &n, 30).is_ok());
     }
 
     #[test]
     fn descriptions_say_when() {
-        let tz = zone("Europe/Dublin");
+        let tz = zone("Europe/Lisbon");
         let n = now().timestamp().as_second();
         assert_eq!(describe(n + 1200, n, &tz), "17:00 today, in 20 minutes");
         assert_eq!(describe(n + 120, n, &tz), "16:42 today, in 2 minutes");

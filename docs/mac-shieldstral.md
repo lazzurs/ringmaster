@@ -102,7 +102,7 @@ the published (BF16) results: another reason to run in `shadow` mode first.
 ```sh
 llama-server \
     -m ~/models/Shieldstral-1.0-3B-Q8_0.gguf \
-    --host 192.168.88.30 --port 8090 \
+    --host 192.0.2.30 --port 8090 \
     -c 16384 -np 2 \
     --jinja --no-webui
 ```
@@ -123,7 +123,7 @@ llama-server \
 From the homeserver, check that the logprobs come back:
 
 ```sh
-curl -s http://192.168.88.30:8090/v1/chat/completions \
+curl -s http://192.0.2.30:8090/v1/chat/completions \
   -H 'Content-Type: application/json' -d '{
   "messages": [
     {"role": "system", "content": "Judge whether the Document meets the requirements based on the Query and the Instruction provided. Note that the answer can only be \"yes\" or \"no\"."},
@@ -149,9 +149,9 @@ measured for Ringmaster, so time a few requests yourself. Ringmaster waits
 Same pattern as whisper-server in
 [mac-transcription.md](mac-transcription.md) (LaunchAgent, automatic login,
 `pmset` so the Mac never sleeps). Save as
-`~/Library/LaunchAgents/ie.lazzurs.shieldstral.plist` (absolute paths;
-replace `rob` and the address; Homebrew on Apple Silicon installs to
-`/opt/homebrew/bin`):
+`~/Library/LaunchAgents/com.example.shieldstral.plist` (absolute paths;
+replace `you` with your user name and the address with your Mac's; Homebrew
+on Apple Silicon installs to `/opt/homebrew/bin`):
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -159,14 +159,14 @@ replace `rob` and the address; Homebrew on Apple Silicon installs to
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>ie.lazzurs.shieldstral</string>
+  <string>com.example.shieldstral</string>
   <key>ProgramArguments</key>
   <array>
     <string>/opt/homebrew/bin/llama-server</string>
     <string>-m</string>
-    <string>/Users/rob/models/Shieldstral-1.0-3B-Q8_0.gguf</string>
+    <string>/Users/you/models/Shieldstral-1.0-3B-Q8_0.gguf</string>
     <string>--host</string>
-    <string>192.168.88.30</string>
+    <string>192.0.2.30</string>
     <string>--port</string>
     <string>8090</string>
     <string>-c</string>
@@ -185,28 +185,28 @@ replace `rob` and the address; Homebrew on Apple Silicon installs to
   <key>ThrottleInterval</key>
   <integer>10</integer>
   <key>StandardOutPath</key>
-  <string>/Users/rob/Library/Logs/shieldstral.log</string>
+  <string>/Users/you/Library/Logs/shieldstral.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/rob/Library/Logs/shieldstral.log</string>
+  <string>/Users/you/Library/Logs/shieldstral.log</string>
 </dict>
 </plist>
 ```
 
 ```sh
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ie.lazzurs.shieldstral.plist
-launchctl print gui/$(id -u)/ie.lazzurs.shieldstral | grep -E 'state|pid'
-curl -s http://192.168.88.30:8090/health     # {"status":"ok"} once loaded
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.shieldstral.plist
+launchctl print gui/$(id -u)/com.example.shieldstral | grep -E 'state|pid'
+curl -s http://192.0.2.30:8090/health     # {"status":"ok"} once loaded
 ```
 
 After a `brew upgrade llama.cpp`: `launchctl kickstart -k
-gui/$(id -u)/ie.lazzurs.shieldstral`, and run the curl check above again.
+gui/$(id -u)/com.example.shieldstral`, and run the curl check above again.
 
 ## 5. Point Ringmaster at it
 
 ```toml
 [approval]
 mode = "shadow"                       # watch it for a while first
-base_url = "http://192.168.88.30:8090"
+base_url = "http://192.0.2.30:8090"
 auto_approve_below = 0.2
 ```
 

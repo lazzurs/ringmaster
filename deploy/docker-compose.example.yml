@@ -14,7 +14,7 @@
 #   NTFY_TOKEN=tk_...                       (if your ntfy topic needs auth)
 #   TUNNEL_TOKEN=<Cloudflare Tunnel token>
 #   NEXTCLOUD_HOST=https://cloud.example.com
-#   NEXTCLOUD_USERNAME=rob
+#   NEXTCLOUD_USERNAME=alice
 #   NEXTCLOUD_PASSWORD=<Nextcloud app password>
 #   HOMEY_MCP_TOKEN=...                     (if the Homey MCP server needs one)
 #   SHIELDSTRAL_API_KEY=...                 (if [approval] api_key_env names it and

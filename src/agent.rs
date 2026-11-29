@@ -3072,21 +3072,21 @@ mod tests {
     fn recording_times_follow_the_zone_and_its_daylight_saving() {
         // Summer time, with milliseconds dropped (not rounded).
         assert_eq!(
-            recorded_line("Europe/Dublin", Some(1_784_118_896_789)),
-            "Wednesday 2026-07-15 13:34:56 IST"
+            recorded_line("Europe/Lisbon", Some(1_784_118_896_789)),
+            "Wednesday 2026-07-15 13:34:56 WEST"
         );
         assert_eq!(
-            recorded_line("Europe/Dublin", Some(1_768_464_000_000)),
-            "Thursday 2026-01-15 08:00:00 GMT"
+            recorded_line("Europe/Lisbon", Some(1_768_464_000_000)),
+            "Thursday 2026-01-15 08:00:00 WET"
         );
         // Either side of the spring-forward transition.
         assert_eq!(
-            recorded_line("Europe/Dublin", Some(1_774_745_999_000)),
-            "Sunday 2026-03-29 00:59:59 GMT"
+            recorded_line("Europe/Lisbon", Some(1_774_745_999_000)),
+            "Sunday 2026-03-29 00:59:59 WET"
         );
         assert_eq!(
-            recorded_line("Europe/Dublin", Some(1_774_746_000_000)),
-            "Sunday 2026-03-29 02:00:00 IST"
+            recorded_line("Europe/Lisbon", Some(1_774_746_000_000)),
+            "Sunday 2026-03-29 02:00:00 WEST"
         );
         // The default zone, and an unknown one (validation normally refuses
         // it) both format as UTC.

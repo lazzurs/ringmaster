@@ -3,7 +3,7 @@
 Ringmaster does not transcribe audio itself. It converts each recording to a
 16 kHz mono WAV and posts it to whisper.cpp's `whisper-server`, running
 natively on an Apple Silicon Mac so it can use the GPU through Metal (Docker
-on macOS cannot). This page sets that up on an M1 so it survives reboots,
+on macOS cannot). This page sets that up so it survives reboots,
 power cuts and nobody being logged in.
 
 Checked against whisper.cpp **v1.9.6** (`examples/server/server.cpp`).
@@ -29,8 +29,9 @@ ls build/bin/whisper-server       # the binary the LaunchAgent runs
 
 ## 2. Download the model
 
-`large-v3-turbo` is the best accuracy/speed trade-off for short commands on an
-M1 (about 1.6 GB; `large-v3-turbo-q5_0` is a smaller quantised variant):
+`large-v3-turbo` is the best accuracy/speed trade-off for short commands on
+Apple Silicon (about 1.6 GB; `large-v3-turbo-q5_0` is a smaller quantised
+variant):
 
 ```sh
 cd ~/src/whisper.cpp
@@ -50,10 +51,10 @@ ls -lh models/ggml-large-v3-turbo.bin
 From the homeserver:
 
 ```sh
-curl -s http://mac-mini.lan:8178/health
+curl -s http://mac.local:8178/health
 # {"status":"ok"}   (503 {"status":"loading model"} while it starts)
 
-curl -s http://mac-mini.lan:8178/inference \
+curl -s http://mac.local:8178/inference \
   -F file=@samples/jfk.wav -F response_format=json -F temperature=0.0
 # {"text":" And so my fellow Americans, ..."}
 ```
@@ -61,12 +62,12 @@ curl -s http://mac-mini.lan:8178/inference \
 Notes on the flags:
 
 * `--host 0.0.0.0` listens on every interface. Prefer the Mac's LAN address
-  (e.g. `--host 192.168.88.20`) so it is not reachable on other interfaces.
+  (e.g. `--host 192.0.2.20`) so it is not reachable on other interfaces.
   `whisper-server` has **no authentication**: keep it on the LAN, and allow
   it through the macOS firewall only from the homeserver if you can.
 * Flash attention is on by default in this version (`-nfa` turns it off).
-* `--threads 4` matches the M1's four performance cores; Metal does the heavy
-  lifting either way.
+* `--threads 4` matches the four performance cores of an M1; use your Mac's
+  count. Metal does the heavy lifting either way.
 * Do **not** pass `--convert`: it needs ffmpeg on the Mac. Ringmaster sends
   WAV already.
 * Ringmaster sends `language`, `temperature`, `response_format=json` and an
@@ -78,13 +79,14 @@ Notes on the flags:
   along with your board and device names, and check the `transcript` rows
   of the audit log for how whisper actually hears them.
 
-Then set `[stt] primary_url = "http://mac-mini.lan:8178"` in Ringmaster's
+Then set `[stt] primary_url = "http://mac.local:8178"` in Ringmaster's
 config. A second Mac can be `fallback_url`.
 
 ## 4. Run it at login with launchd
 
-Save as `~/Library/LaunchAgents/ie.lazzurs.whisper-server.plist` (paths must
-be absolute; replace `rob` and the address):
+Save as `~/Library/LaunchAgents/com.example.whisper-server.plist` (paths must
+be absolute; replace `you` with your user name and the address with your
+Mac's):
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -92,14 +94,14 @@ be absolute; replace `rob` and the address):
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>ie.lazzurs.whisper-server</string>
+  <string>com.example.whisper-server</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/Users/rob/src/whisper.cpp/build/bin/whisper-server</string>
+    <string>/Users/you/src/whisper.cpp/build/bin/whisper-server</string>
     <string>--model</string>
-    <string>/Users/rob/src/whisper.cpp/models/ggml-large-v3-turbo.bin</string>
+    <string>/Users/you/src/whisper.cpp/models/ggml-large-v3-turbo.bin</string>
     <string>--host</string>
-    <string>192.168.88.20</string>
+    <string>192.0.2.20</string>
     <string>--port</string>
     <string>8178</string>
     <string>--language</string>
@@ -108,7 +110,7 @@ be absolute; replace `rob` and the address):
     <string>4</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>/Users/rob/src/whisper.cpp</string>
+  <string>/Users/you/src/whisper.cpp</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -120,9 +122,9 @@ be absolute; replace `rob` and the address):
   <key>ThrottleInterval</key>
   <integer>10</integer>
   <key>StandardOutPath</key>
-  <string>/Users/rob/Library/Logs/whisper-server.log</string>
+  <string>/Users/you/Library/Logs/whisper-server.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/rob/Library/Logs/whisper-server.log</string>
+  <string>/Users/you/Library/Logs/whisper-server.log</string>
 </dict>
 </plist>
 ```
@@ -130,14 +132,14 @@ be absolute; replace `rob` and the address):
 Load it and check:
 
 ```sh
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ie.lazzurs.whisper-server.plist
-launchctl print gui/$(id -u)/ie.lazzurs.whisper-server | grep -E 'state|pid'
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.whisper-server.plist
+launchctl print gui/$(id -u)/com.example.whisper-server | grep -E 'state|pid'
 tail -f ~/Library/Logs/whisper-server.log
 ```
 
-After editing the plist: `launchctl bootout gui/$(id -u)/ie.lazzurs.whisper-server`
+After editing the plist: `launchctl bootout gui/$(id -u)/com.example.whisper-server`
 and bootstrap again. After a whisper.cpp upgrade, `launchctl kickstart -k
-gui/$(id -u)/ie.lazzurs.whisper-server`.
+gui/$(id -u)/com.example.whisper-server`.
 
 A LaunchAgent only runs while the user is logged in, hence the next step. (A
 system LaunchDaemon would start without a login, but GPU access from a

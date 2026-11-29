@@ -561,7 +561,7 @@ mod tests {
     fn fallback_is_checked_against_the_requirement_and_the_profile() {
         let tools = vec!["nextcloud/deck_*".to_string()];
         let mut cfg = req("nextcloud/deck_create_card", &[], &[]);
-        let ok = json!({"stackId": 49, "title": "{{title}}", "description": "{{transcript}}"});
+        let ok = json!({"stackId": 7, "title": "{{title}}", "description": "{{transcript}}"});
         cfg.fallback = Some(fallback("nextcloud/deck_create_card", ok.clone()));
         assert!(Requirement::new(&cfg, &tools).is_ok());
         for (tool, args, why) in [
@@ -605,7 +605,7 @@ mod tests {
     #[test]
     fn placeholders_are_filled_and_keep_types() {
         let args = json!({
-            "stackId": 49,
+            "stackId": 7,
             "title": "{{title}}",
             "description": "Said: {{transcript}}",
             "confirm": true,
@@ -624,7 +624,7 @@ mod tests {
         assert_eq!(
             Value::Object(out),
             json!({
-                "stackId": 49,
+                "stackId": 7,
                 "title": "Buy milk",
                 "description": "Said: buy milk. and eggs",
                 "confirm": true,

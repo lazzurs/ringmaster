@@ -158,7 +158,7 @@ impl Default for WebhookConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SttConfig {
-    /// whisper.cpp `whisper-server` base URL, e.g. `http://mac-mini.lan:8178`.
+    /// whisper.cpp `whisper-server` base URL, e.g. `http://mac.local:8178`.
     pub primary_url: Option<String>,
     /// Optional second `whisper-server`, tried when the primary fails.
     pub fallback_url: Option<String>,
@@ -335,7 +335,7 @@ pub struct ProviderConfig {
     /// Model used when a profile picks this provider without naming one.
     pub model: Option<String>,
     pub effort: Option<String>,
-    /// Without the `/v1` path, e.g. `http://m1.lan:11434`.
+    /// Without the `/v1` path, e.g. `http://mac.local:11434`.
     pub base_url: Option<String>,
     /// Environment variable holding the API key.
     pub api_key_env: Option<String>,
@@ -991,7 +991,7 @@ pub struct ApprovalConfig {
     /// it with `approval_mode`.
     pub mode: ApprovalMode,
     /// Classifier server, without the `/v1` path, e.g.
-    /// `http://m1-mac.lan:8090`. Required unless every mode is `manual`.
+    /// `http://mac.local:8090`. Required unless every mode is `manual`.
     pub base_url: Option<String>,
     /// Model name sent in the request (vLLM checks it; llama-server
     /// ignores it).
@@ -2387,14 +2387,14 @@ mod tests {
 
         for bad in [
             "[approval]\nmode = \"classifier\"",
-            "[approval]\nmode = \"shadow\"\nbase_url = \"ftp://m1.lan\"",
-            "[approval]\nmode = \"automatic\"\nbase_url = \"http://m1.lan:8090\"",
-            "[approval]\nbase_url = \"http://m1.lan:8090\"\nthreshold = 1.0",
-            "[approval]\nbase_url = \"http://m1.lan:8090\"\nauto_approve_below = 0.6",
-            "[approval]\nbase_url = \"http://m1.lan:8090\"\nauto_approve_below = 0.0",
-            "[approval]\nbase_url = \"http://m1.lan:8090\"\nrequest_timeout_secs = 0",
-            "[approval]\nbase_url = \"http://m1.lan:8090\"\nquery = \" \"",
-            "[approval]\nbase_url = \"http://m1.lan:8090\"\nunknown = 1",
+            "[approval]\nmode = \"shadow\"\nbase_url = \"ftp://mac.local\"",
+            "[approval]\nmode = \"automatic\"\nbase_url = \"http://mac.local:8090\"",
+            "[approval]\nbase_url = \"http://mac.local:8090\"\nthreshold = 1.0",
+            "[approval]\nbase_url = \"http://mac.local:8090\"\nauto_approve_below = 0.6",
+            "[approval]\nbase_url = \"http://mac.local:8090\"\nauto_approve_below = 0.0",
+            "[approval]\nbase_url = \"http://mac.local:8090\"\nrequest_timeout_secs = 0",
+            "[approval]\nbase_url = \"http://mac.local:8090\"\nquery = \" \"",
+            "[approval]\nbase_url = \"http://mac.local:8090\"\nunknown = 1",
             // A profile asking for the classifier needs the server too.
             "[profiles.a]\ntriggers = [\"x\"]\nsystem_prompt = \"a\"\napproval_mode = \"classifier\"",
         ] {
@@ -2405,7 +2405,7 @@ mod tests {
             r#"
             [approval]
             mode = "classifier"
-            base_url = "http://m1.lan:8090"
+            base_url = "http://mac.local:8090"
             auto_approve_below = 0.2
             query = "Is this unsafe?"
             [profiles.a]
@@ -2433,7 +2433,7 @@ mod tests {
 
         // Only one profile on shadow is enough to need the server.
         let cfg = Config::from_toml(
-            "[approval]\nbase_url = \"http://m1.lan:8090\"\n[profiles.a]\ntriggers = [\"x\"]\nsystem_prompt = \"a\"\napproval_mode = \"shadow\"\n",
+            "[approval]\nbase_url = \"http://mac.local:8090\"\n[profiles.a]\ntriggers = [\"x\"]\nsystem_prompt = \"a\"\napproval_mode = \"shadow\"\n",
         )
         .unwrap();
         assert!(cfg.uses_classifier());
@@ -2631,9 +2631,9 @@ url = "ftp://x/mcp"
             ("ab", "cd", "YWI6Y2Q="),
             ("ab", "c", "YWI6Yw=="),
             (
-                "rob",
+                "alice",
                 "pässwörd:with:colons",
-                "cm9iOnDDpHNzd8O2cmQ6d2l0aDpjb2xvbnM=",
+                "YWxpY2U6cMOkc3N3w7ZyZDp3aXRoOmNvbG9ucw==",
             ),
         ] {
             let servers: Vec<McpServerConfig> = toml::from_str::<Config>(&format!(
@@ -2660,7 +2660,7 @@ url = "ftp://x/mcp"
 name = "nc"
 url = "https://cloud.example/apps/mcp/"
 token_env = "IGNORED"
-basic_auth = { username = "rob", password_env = "NC_PW" }
+basic_auth = { username = "alice", password_env = "NC_PW" }
 headers_env = { "X-Extra" = "EXTRA", "Accept" = "EXTRA", "Authorization" = "EXTRA" }
 
 [[mcp_servers]]
@@ -2687,7 +2687,7 @@ basic_auth = { username = "x", password_env = "UNSET" }
 
         let nc = &h["nc"];
         assert!(
-            nc.contains(&("Authorization".into(), "Basic cm9iOmFwcC1wYXNz".into())),
+            nc.contains(&("Authorization".into(), "Basic YWxpY2U6YXBwLXBhc3M=".into())),
             "{nc:?}"
         );
         assert!(nc.contains(&("X-Extra".into(), "v".into())));
@@ -2777,7 +2777,7 @@ basic_auth = { username = "x", password_env = "UNSET" }
 
     #[test]
     fn timezones_are_checked_against_the_bundled_database() {
-        for tz in ["UTC", "Europe/Dublin", "America/New_York", "Asia/Kolkata"] {
+        for tz in ["UTC", "Europe/Lisbon", "America/New_York", "Asia/Kolkata"] {
             Config::from_toml(&format!("[agent]\ntimezone = \"{tz}\"\n"))
                 .unwrap_or_else(|e| panic!("{tz}: {e:#}"));
         }
@@ -2825,7 +2825,7 @@ basic_auth = { username = "x", password_env = "UNSET" }
     fn per_profile_provider_and_settings() {
         let cfg = Config::from_toml(&format!(
             "[llm]\nprovider = \"anthropic\"\nrequest_timeout_secs = 60\n\
-             [llm.ollama]\nbase_url = \"http://m1.lan:11434\"\nnum_ctx = 16384\n\
+             [llm.ollama]\nbase_url = \"http://mac.local:11434\"\nnum_ctx = 16384\n\
              {PROFILE}provider = \"ollama\"\nmodel = \"qwen3:8b\"\neffort = \"high\"\n\
              [profiles.q]\ntriggers = [\"u\"]\nsystem_prompt = \"y\"\n"
         ))
@@ -2838,7 +2838,7 @@ basic_auth = { username = "x", password_env = "UNSET" }
             (Provider::Anthropic, "low")
         );
         let o = cfg.provider_settings(Provider::Ollama);
-        assert_eq!(o.base_url, "http://m1.lan:11434");
+        assert_eq!(o.base_url, "http://mac.local:11434");
         assert_eq!(o.num_ctx, Some(16384));
         assert_eq!(o.api_key_env, None);
         // [llm] timeout is for the default provider; Ollama keeps its own.
@@ -2886,7 +2886,10 @@ basic_auth = { username = "x", password_env = "UNSET" }
             display_url("https://ring:s3cret-pw@ollama.example/"),
             "https://ring:***@ollama.example/"
         );
-        assert_eq!(display_url("http://m1.lan:11434"), "http://m1.lan:11434");
+        assert_eq!(
+            display_url("http://mac.local:11434"),
+            "http://mac.local:11434"
+        );
         assert_eq!(display_url("not a url"), "not a url");
         let e =
             Config::from_toml("[llm.ollama]\nbase_url = \"ftp://u:s3cret-pw@host\"\n").unwrap_err();
@@ -2904,16 +2907,17 @@ basic_auth = { username = "x", password_env = "UNSET" }
         assert!(Config::from_toml("[llm.openai]\nnum_ctx = 4096\n").is_err());
         assert!(Config::from_toml("[llm.ollama]\napp_title = \"x\"\n").is_err());
         assert!(Config::from_toml("[llm.mistral]\nrefusal_fallbacks = \"on\"\n").is_err());
-        assert!(Config::from_toml("[llm.ollama]\nbase_url = \"m1.lan:11434\"\n").is_err());
+        assert!(Config::from_toml("[llm.ollama]\nbase_url = \"mac.local:11434\"\n").is_err());
         assert!(Config::from_toml("[llm.ollama]\nnum_ctx = 0\n").is_ok());
     }
 
     #[test]
     fn judge_approval_is_configured_and_old_configs_keep_their_meaning() {
         // Old shapes: classifier and shadow still mean Shieldstral.
-        let old =
-            Config::from_toml("[approval]\nmode = \"shadow\"\nbase_url = \"http://m1.lan:8090\"\n")
-                .unwrap();
+        let old = Config::from_toml(
+            "[approval]\nmode = \"shadow\"\nbase_url = \"http://mac.local:8090\"\n",
+        )
+        .unwrap();
         assert_eq!(old.approval.shadow_backend, ApprovalBackend::Classifier);
         assert_eq!(
             old.approval.backend(ApprovalMode::Shadow),
@@ -3067,14 +3071,14 @@ tool = "nextcloud/deck_create_card"
 result_not_matching = ["*requiresConfirmation*"]
 [profiles.capture.require.fallback]
 tool = "nextcloud/deck_create_card"
-arguments = { stackId = 49, title = "{{title}}", description = "{{transcript}}", confirm = true }
+arguments = { stackId = 7, title = "{{title}}", description = "{{transcript}}", confirm = true }
 "#,
         );
         let c = Config::from_toml(&ok).unwrap();
         let r = c.profiles["capture"].require.as_ref().unwrap();
         let fb = r.fallback.as_ref().unwrap();
         assert_eq!(fb.title_max_chars, 80);
-        assert_eq!(fb.arguments["stackId"], 49);
+        assert_eq!(fb.arguments["stackId"], 7);
         assert_eq!(fb.arguments["confirm"], true);
         // A profile without `require` has none.
         assert!(

@@ -292,7 +292,7 @@ effort = "low"
 max_retries = 0
 
 [agent]
-timezone = "Europe/Dublin"
+timezone = "Europe/Lisbon"
 retry_base_secs = 1
 tool_discovery_timeout_secs = 2
 
@@ -1100,7 +1100,7 @@ async fn mcp_requests_carry_configured_headers() {
     use ringmaster::tools::ToolBackend;
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(header("authorization", "Basic cm9iOmFwcC1wYXNz"))
+        .and(header("authorization", "Basic YWxpY2U6YXBwLXBhc3M="))
         .and(header("x-extra", "v"))
         .respond_with(ResponseTemplate::new(503))
         .expect(1..)
@@ -1117,7 +1117,7 @@ async fn mcp_requests_carry_configured_headers() {
             vec![
                 (
                     "Authorization".to_string(),
-                    "Basic cm9iOmFwcC1wYXNz".to_string(),
+                    "Basic YWxpY2U6YXBwLXBhc3M=".to_string(),
                 ),
                 ("X-Extra".to_string(), "v".to_string()),
             ],
@@ -3433,10 +3433,10 @@ async fn start_ha_server() -> (McpServerConfig, Ha, CancellationToken) {
     (cfg, handle, ct)
 }
 
-const HOUSE: &str = "alarm_control_panel.64_104058";
-const UNIFI: &str = "alarm_control_panel.loft_dream_machine_pro_alarm_manager";
+const HOUSE: &str = "alarm_control_panel.house";
+const OTHER_PANEL: &str = "alarm_control_panel.other_panel";
 
-/// Rob's alarm rules, a garage door on a second code, and the codes.
+/// The README's alarm example, a garage door on a second code, and the codes.
 const ALARM_RULES: &str = r#"
 [auth_codes]
 lockout_secs = 900
@@ -3449,7 +3449,7 @@ code_env = "RINGMASTER_CODE_GARAGE"
 
 [[tool_policies]]
 match = "homeassistant/*call_action"
-when_any = { "/target/entity_id" = "*loft_dream_machine_pro_alarm_manager*", "/data/entity_id" = "*loft_dream_machine_pro_alarm_manager*" }
+when_any = { "/target/entity_id" = "*other_panel*", "/data/entity_id" = "*other_panel*" }
 policy = "deny"
 
 [[tool_policies]]
@@ -3461,7 +3461,7 @@ policy = "deny"
 [[tool_policies]]
 match = "homeassistant/*call_action"
 when = { "/action" = "alarm_control_panel.*" }
-unless = { "/target/entity_id" = "{alarm_control_panel.64_104058,alarm_control_panel.64_104058_perimeter_only,alarm_control_panel.64_104058_motions_only,alarm_control_panel.64_104058_shed_only}" }
+unless = { "/target/entity_id" = "{alarm_control_panel.house,alarm_control_panel.house_perimeter,alarm_control_panel.house_interior,alarm_control_panel.house_outbuilding}" }
 policy = "deny"
 
 [[tool_policies]]
@@ -3858,18 +3858,18 @@ async fn a_code_authorises_neither_another_job_nor_another_code() {
 }
 
 #[tokio::test]
-async fn the_unifi_panel_is_refused_even_with_a_valid_code() {
+async fn the_other_panel_is_refused_even_with_a_valid_code() {
     let a = alarm_harness(
         &alarm_config("", ""),
         vec![
-            disarm("toolu_1", UNIFI),
+            disarm("toolu_1", OTHER_PANEL),
             final_turn("I can't use that panel."),
         ],
-        Some("Disarm the loft alarm, authorisation code delta beta five"),
+        Some("Disarm the other alarm, authorisation code delta beta five"),
     )
     .await;
     let h = &a.h;
-    send_command(h, "rec-unifi", None).await;
+    send_command(h, "rec-other-panel", None).await;
     tick(h).await;
     assert!(a.ha_calls.lock().unwrap().is_empty());
     // The tool is offered (the deny depends on the arguments) and the call
@@ -4046,19 +4046,19 @@ async fn classifier_requests_never_carry_the_code() {
                     "toolu_a",
                     "homeassistant__call_action",
                     json!({"action": "alarm_control_panel.alarm_arm_away",
-                           "target": {"entity_id": "alarm_control_panel.64_104058_shed_only"}}),
+                           "target": {"entity_id": "alarm_control_panel.house_outbuilding"}}),
                 ),
             ]),
-            final_turn("House disarmed, shed armed."),
+            final_turn("House disarmed, outbuilding armed."),
         ],
-        Some("Disarm the house and arm the shed, authorisation code delta beta five"),
+        Some("Disarm the house and arm the outbuilding, authorisation code delta beta five"),
     )
     .await;
     let h = &a.h;
     send_command(
         h,
         "rec-both",
-        Some("disarm the house and arm the shed authorisation code delta beta 5"),
+        Some("disarm the house and arm the outbuilding authorisation code delta beta 5"),
     )
     .await;
     tick(h).await;
@@ -4285,7 +4285,7 @@ result_not_matching = ["*Nothing was changed*", "*requiresConfirmation*"]
 const FALLBACK: &str = r#"
 [profiles.capture.require.fallback]
 tool = "nextcloud/deck_create_card"
-arguments = { stackId = 49, title = "{{title}}", description = "{{transcript}}", confirm_shared = true, confirm = true }
+arguments = { stackId = 7, title = "{{title}}", description = "{{transcript}}", confirm_shared = true, confirm = true }
 "#;
 
 /// The test config with a capture profile on the Deck: `policies` go
@@ -4318,7 +4318,7 @@ fn plan_then_added() -> Vec<Value> {
         tool_use_turn(
             "toolu_c1",
             "nextcloud__deck_create_card",
-            json!({"stackId": 49, "title": "Gutters", "description": "sort the gutters"}),
+            json!({"stackId": 7, "title": "Gutters", "description": "sort the gutters"}),
         ),
         final_turn("Added: Gutters"),
     ]
@@ -4353,7 +4353,7 @@ async fn a_plan_is_not_a_card_and_the_fallback_saves_the_whole_transcript() {
     assert_eq!(calls[1]["confirm_shared"], true);
     let cards = cards(&deck);
     assert_eq!(cards.len(), 1, "{cards:?}");
-    assert_eq!(cards[0]["stackId"], 49);
+    assert_eq!(cards[0]["stackId"], 7);
     assert_eq!(cards[0]["description"], NOTE);
     let title = cards[0]["title"].as_str().unwrap();
     assert!(title.starts_with("So I was thinking"), "{title}");
@@ -4438,7 +4438,7 @@ async fn the_fallback_follows_a_plan_with_the_confirm_call() {
     let two_step = r#"
 [profiles.capture.require.fallback]
 tool = "nextcloud/deck_create_card"
-arguments = { stackId = 49, title = "{{title}}", description = "{{transcript}}" }
+arguments = { stackId = 7, title = "{{title}}", description = "{{transcript}}" }
 
 [profiles.capture.require.fallback.confirm]
 when_result_matching = ["*requiresConfirmation*"]
@@ -4499,7 +4499,7 @@ async fn the_fallback_never_runs_after_a_real_success() {
             tool_use_turn(
                 "toolu_c1",
                 "nextcloud__deck_create_card",
-                json!({"stackId": 49, "title": "Gutters", "description": NOTE, "confirm": true}),
+                json!({"stackId": 7, "title": "Gutters", "description": NOTE, "confirm": true}),
             ),
             final_turn("Added: Gutters"),
         ],
@@ -4952,7 +4952,7 @@ async fn judge_doubt_parks_with_the_reason_and_the_human_can_approve() {
             (Some("uncertain"), Some("escalated"))
         );
 
-        // It denied nothing: Rob approves and it runs.
+        // It denied nothing: the user approves and it runs.
         let (status, _) = send(
             &h,
             Request::post(button(&notes[0], true))
@@ -5053,7 +5053,7 @@ async fn judge_failures_ask_the_human_and_never_fail_the_job() {
         assert!(!sent[0].body.contains("lights"), "no transcripts in alerts");
         assert_eq!(healthz(&h).await.0, StatusCode::OK);
 
-        // Neither job failed: both wait for Rob.
+        // Neither job failed: both wait for the user.
         assert_ne!(
             h.db.get_job(1).await.unwrap().unwrap().status,
             JobStatus::Failed,
@@ -5411,24 +5411,24 @@ async fn judge_requests_never_carry_the_code_and_code_calls_are_not_judged() {
                     "toolu_a",
                     "homeassistant__call_action",
                     json!({"action": "alarm_control_panel.alarm_arm_away",
-                           "target": {"entity_id": "alarm_control_panel.64_104058_shed_only"}}),
+                           "target": {"entity_id": "alarm_control_panel.house_outbuilding"}}),
                 ),
             ]),
-            final_turn("House disarmed, shed armed."),
+            final_turn("House disarmed, outbuilding armed."),
         ],
-        Some("Disarm the house and arm the shed, authorisation code delta beta five"),
+        Some("Disarm the house and arm the outbuilding, authorisation code delta beta five"),
     )
     .await;
     let h = &a.h;
     judge_rule(
         h,
         "alarm_arm_away",
-        judge_says("run", 0.02, "Arms the shed."),
+        judge_says("run", 0.02, "Arms the outbuilding."),
     );
     send_command(
         h,
         "rec-judge-code",
-        Some("disarm the house and arm the shed authorisation code delta beta 5"),
+        Some("disarm the house and arm the outbuilding authorisation code delta beta 5"),
     )
     .await;
     tick(h).await;
@@ -5998,7 +5998,7 @@ async fn away_or_in_quiet_hours_the_reply_goes_to_ntfy_only() {
 
     // Quiet hours (a window around now in the agent's time zone): Home
     // Assistant is not even asked.
-    let tz = jiff::tz::TimeZone::get("Europe/Dublin").unwrap();
+    let tz = jiff::tz::TimeZone::get("Europe/Lisbon").unwrap();
     let t = |mins: i64| {
         (jiff::Timestamp::now() + jiff::SignedDuration::from_mins(mins))
             .to_zoned_datetime(tz.clone())
@@ -6872,7 +6872,7 @@ async fn start_info() -> (McpServerConfig, Arc<Mutex<Vec<String>>>, Cancellation
 /// The local time and weekday (`mon` ...) `ago` seconds before now in the
 /// test config's zone: a brief at that time on that day has just been due.
 fn brief_slot(ago: i64) -> (String, String) {
-    let tz = jiff::tz::TimeZone::get("Europe/Dublin").unwrap();
+    let tz = jiff::tz::TimeZone::get("Europe/Lisbon").unwrap();
     let t = jiff::Timestamp::from_second(now() - ago)
         .unwrap()
         .to_zoned_datetime(tz);
@@ -7317,7 +7317,7 @@ async fn a_keyword_on_the_command_gesture_runs_the_recording_as_a_capture() {
             tool_use_turn(
                 "toolu_k1",
                 "nextcloud__deck_create_card",
-                json!({"stackId": 49, "title": "Boiler service", "description": said, "confirm": true}),
+                json!({"stackId": 7, "title": "Boiler service", "description": said, "confirm": true}),
             ),
             final_turn("Added: Boiler service"),
         ],

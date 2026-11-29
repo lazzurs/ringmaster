@@ -1,7 +1,8 @@
 name: CI
 
 # The job names below are the required status checks on main (configured in
-# lazzurs/gitops-environments). Renaming a job means updating them there.
+# branch protection, managed outside this repository). Renaming a job means
+# updating them there.
 
 on:
   pull_request:

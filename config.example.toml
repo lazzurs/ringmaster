@@ -32,8 +32,8 @@ notify_test_events = true
 
 [stt]
 # whisper.cpp whisper-server on the Mac (docs/mac-transcription.md).
-primary_url = "http://mac-mini.lan:8178"
-# fallback_url = "http://macbook.lan:8178"
+primary_url = "http://mac.local:8178"
+# fallback_url = "http://laptop.local:8178"
 language = "en"
 # Biases recognition towards your own names. Keep it short and specific.
 # Put your own Deck board and list names here.
@@ -104,13 +104,13 @@ refusal_fallbacks = "auto"
 # Ollama on a Mac on the LAN (OLLAMA_HOST=0.0.0.0:11434 on the Mac). No key.
 # Use a model with tool support. effort -> think (none turns thinking off).
 # [llm.ollama]
-# base_url = "http://m1-mac.lan:11434"
+# base_url = "http://mac.local:11434"
 # model = "qwen3:8b"                # or llama3.1:8b, qwen2.5:7b
 # num_ctx = 8192                    # context window; Ollama's own default is 4096 on 16 GB
 # request_timeout_secs = 600        # local models are slow
 
 [agent]
-timezone = "Europe/Dublin"
+timezone = "Europe/Lisbon"
 confirmation_ttl_secs = 600
 # Default maximum age of a job; profiles override it below.
 job_max_age_secs = 3600
@@ -200,7 +200,7 @@ failure_window_secs = 900         # ...within this window
 # [approval]
 # mode = "shadow"                       # manual | shadow | classifier | judge
 # shadow_backend = "classifier"         # what shadow records: classifier | judge
-# base_url = "http://m1-mac.lan:8090"   # llama-server or vLLM, without /v1
+# base_url = "http://mac.local:8090"   # llama-server or vLLM, without /v1
 # model = "mistralai/Shieldstral-1.0-3B"  # vLLM checks it; llama-server ignores it
 # # api_key_env = "SHIELDSTRAL_API_KEY" # if the server wants a bearer token
 # request_timeout_secs = 15             # then ask a human instead
@@ -327,7 +327,7 @@ name = "nextcloud"
 url = "http://nextcloud-mcp:8000/mcp"
 # Credentials, if the server needs them (values come from the environment):
 #   token_env = "SOME_TOKEN"                                        -> Bearer
-#   basic_auth = { username = "rob", password_env = "NC_APP_PASSWORD" } -> Basic
+#   basic_auth = { username = "alice", password_env = "NC_APP_PASSWORD" } -> Basic
 #   headers_env = { "X-Api-Key" = "SOME_KEY" }                      -> any header
 
 # Add more servers the same way. A server that is down or misbehaving never
@@ -382,10 +382,10 @@ url = "http://nextcloud-mcp:8000/mcp"
 # target = { entity_id, device_id, area_id, floor_id, label_id }, data = {...} }.
 # Order matters: the first matching rule wins.
 #
-# # Never touch the UniFi alarm panel, whatever the action.
+# # Never touch the other alarm panel, whatever the action.
 # [[tool_policies]]
 # match = "homeassistant/*call_action"
-# when_any = { "/target/entity_id" = "*loft_dream_machine_pro_alarm_manager*", "/data/entity_id" = "*loft_dream_machine_pro_alarm_manager*" }
+# when_any = { "/target/entity_id" = "*other_panel*", "/data/entity_id" = "*other_panel*" }
 # policy = "deny"
 #
 # # Alarm actions name their panel by entity id in `target`: no areas,
@@ -396,12 +396,12 @@ url = "http://nextcloud-mcp:8000/mcp"
 # when_any = { "/target/area_id" = "*", "/target/device_id" = "*", "/target/floor_id" = "*", "/target/label_id" = "*", "/data/entity_id" = "*", "/data/area_id" = "*", "/data/device_id" = "*", "/data/floor_id" = "*", "/data/label_id" = "*" }
 # policy = "deny"
 #
-# # ... and only the HomeSecure panel and its partitions (a template or any
+# # ... and only the house panel and its partitions (a template or any
 # # other entity in the list is refused too).
 # [[tool_policies]]
 # match = "homeassistant/*call_action"
 # when = { "/action" = "alarm_control_panel.*" }
-# unless = { "/target/entity_id" = "{alarm_control_panel.64_104058,alarm_control_panel.64_104058_perimeter_only,alarm_control_panel.64_104058_motions_only,alarm_control_panel.64_104058_shed_only}" }
+# unless = { "/target/entity_id" = "{alarm_control_panel.house,alarm_control_panel.house_perimeter,alarm_control_panel.house_interior,alarm_control_panel.house_outbuilding}" }
 # policy = "deny"
 #
 # # Disarming needs the spoken code; without it the model is told so.
@@ -526,7 +526,7 @@ result_not_matching = ["*requiresConfirmation*", "*Nothing was changed*"]
 # shared with you.
 [profiles.capture.require.fallback]
 tool = "nextcloud/deck_create_card"
-arguments = { stackId = 123, title = "{{title}}", description = "{{transcript}}", confirm_shared = true, confirm = true }
+arguments = { stackId = 7, title = "{{title}}", description = "{{transcript}}", confirm_shared = true, confirm = true }
 # Longest title (cut at a word boundary).
 title_max_chars = 80
 # For a server that needs a second call carrying the plan's plan_state (MCP
