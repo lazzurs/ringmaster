@@ -1,0 +1,92 @@
+# pre-commit hooks (https://pre-commit.com). Install them once per clone:
+#
+#   pre-commit install --hook-type pre-commit --hook-type pre-push --hook-type commit-msg
+#
+# Every hook repository is pinned to a full commit SHA, with its tag in a
+# comment (as the actions in .github/workflows are). Update them with
+# `pre-commit autoupdate --freeze` and review the diff.
+#
+# Stages:
+#   pre-commit  file checks, secret scan of the staged changes, workflow lints,
+#               cargo fmt
+#   pre-push    clippy and the public-repository check (tests/public_repo.rs)
+#   commit-msg  Conventional Commits (release-please reads them)
+#
+# CI (the "Pre-commit" job in .github/workflows/ci.yml) runs the pre-commit
+# stage on all files, skipping the hooks that other jobs already cover, and
+# scans the whole git history with gitleaks.
+
+default_install_hook_types: [pre-commit, pre-push, commit-msg]
+default_stages: [pre-commit]
+minimum_pre_commit_version: "3.2.0"
+
+# release-please writes these; their bytes must stay as it writes them.
+exclude: ^(CHANGELOG\.md|\.release-please-manifest\.json)$
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c # v6.0.0
+    hooks:
+      - id: check-merge-conflict
+      - id: check-yaml
+      - id: check-toml
+      - id: check-json
+      - id: check-added-large-files
+        args: [--maxkb=512]
+      - id: check-case-conflict
+      - id: mixed-line-ending
+        args: [--fix=lf]
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+      - id: detect-private-key
+
+  # Secret scanning of the staged changes. Rules: .gitleaks.toml (the default
+  # rules plus a narrow allowlist).
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: 83d9cd684c87d95d656c1458ef04895a7f1cbd8e # v8.30.1
+    hooks:
+      - id: gitleaks
+
+  - repo: https://github.com/rhysd/actionlint
+    rev: 914e7df21a07ef503a81201c76d2b11c789d3fca # v1.7.12
+    hooks:
+      - id: actionlint
+
+  # Security audit of the workflows, dependabot.yml and this file (offline
+  # audits; online ones need a GitHub token).
+  - repo: https://github.com/zizmorcore/zizmor-pre-commit
+    rev: c7d31dc612dffdd4d3b2f2b88b9660d3ab057ee8 # v1.33.1
+    hooks:
+      - id: zizmor
+
+  - repo: https://github.com/compilerla/conventional-pre-commit
+    rev: 33b50eb042bee26eac0ee96ad84aa9c1b4dccdd8 # v4.5.0
+    hooks:
+      - id: conventional-pre-commit
+        stages: [commit-msg]
+        args: [build, chore, ci, docs, feat, fix, perf, refactor, revert, style, test]
+
+  # The same commands as the CI jobs Format, Clippy and Test (AGENTS.md,
+  # "Setup and checks").
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt --all --check
+        entry: cargo +stable fmt --all --check
+        language: system
+        types: [rust]
+        pass_filenames: false
+      - id: cargo-clippy
+        name: cargo clippy --all-targets --locked -- -D warnings
+        entry: cargo +stable clippy --all-targets --locked -- -D warnings
+        language: system
+        files: (\.rs|^Cargo\.(toml|lock))$
+        pass_filenames: false
+        stages: [pre-push]
+      - id: public-repo
+        name: public repository check (tests/public_repo.rs)
+        entry: cargo +stable test --locked --test public_repo
+        language: system
+        always_run: true
+        pass_filenames: false
+        stages: [pre-push]

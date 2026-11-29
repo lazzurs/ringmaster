@@ -1719,6 +1719,30 @@ real MCP server (rmcp) on localhost, including approve and deny.
 `tests/eval.rs` runs `ringmaster eval` against mocked providers and checks
 the shipped fixtures.
 
+### Pre-commit hooks
+
+The repository uses [pre-commit](https://pre-commit.com)
+(`.pre-commit-config.yaml`). Install it and the hooks once per clone:
+
+```sh
+pipx install pre-commit      # or: uv tool install pre-commit
+pre-commit install --hook-type pre-commit --hook-type pre-push --hook-type commit-msg
+```
+
+* On commit: file hygiene (whitespace, line endings, final newline, YAML,
+  TOML and JSON syntax, merge markers, large files, private keys), a
+  [gitleaks](https://github.com/gitleaks/gitleaks) secret scan of the staged
+  changes (`.gitleaks.toml`), actionlint and zizmor on the workflows, and
+  `cargo fmt --all --check`.
+* On push: `cargo clippy --all-targets --locked -- -D warnings` and the
+  public-repository check (`cargo test --test public_repo`).
+* On the commit message: Conventional Commits (release-please reads them).
+
+Run everything by hand with `pre-commit run --all-files` (add
+`--hook-stage pre-push` for the push hooks). The CI job `Pre-commit` runs the
+same hooks and scans the whole git history with gitleaks, so
+`git commit --no-verify` only postpones a failure to the pull request.
+
 ## Releases
 
 Conventional Commits drive [release-please](https://github.com/googleapis/release-please):
