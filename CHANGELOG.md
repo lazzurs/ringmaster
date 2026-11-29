@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.13](https://github.com/lazzurs/ringmaster/compare/v0.1.12...v0.1.13) (2026-11-29)
+
+
+### Features
+
+* follow-ups continue the previous conversation ([#40](https://github.com/lazzurs/ringmaster/issues/40)) ([ab234c6](https://github.com/lazzurs/ringmaster/commit/ab234c6ee871a762a4c4c3e3bc163b1dd74786c1)), closes [#34](https://github.com/lazzurs/ringmaster/issues/34)
+
 ## [0.1.12](https://github.com/lazzurs/ringmaster/compare/v0.1.11...v0.1.12) (2026-11-28)
 
 
