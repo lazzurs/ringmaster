@@ -30,6 +30,7 @@ use crate::config::{Config, WORKER_LOOP_MAX_WAIT_SECS};
 use crate::db::{Claim, Db, Job, JobStatus, LockoutRule, Quarantined, now};
 use crate::health::Health;
 use crate::notify::{Kind, Notification, Notifier};
+use crate::speech::Spoken;
 use crate::stt::{SttError, Transcriber};
 
 /// How often a follow-up waiting for its conversation looks again.
@@ -45,6 +46,15 @@ pub struct Worker {
     pub data_dir: PathBuf,
     pub health: Arc<Health>,
     pub decoder: Decoder,
+}
+
+/// A final reply that may also be spoken (`[reply.speech]`), once the job
+/// is done and its notification sent.
+struct ToSpeak {
+    /// The profile the reply was made under (a follow-up's is its
+    /// conversation's).
+    profile: String,
+    text: String,
 }
 
 enum JobError {
@@ -235,8 +245,12 @@ impl Worker {
     #[tracing::instrument(skip_all, fields(job = job.id, delivery = %job.delivery_id, profile = %job.profile))]
     async fn handle(&self, job: Job) {
         let started = std::time::Instant::now();
+        let mut to_speak = None;
         // A panic fails this job only; the worker and the other jobs go on.
-        let outcome = match AssertUnwindSafe(self.attempt(&job)).catch_unwind().await {
+        let outcome = match AssertUnwindSafe(self.attempt(&job, &mut to_speak))
+            .catch_unwind()
+            .await
+        {
             Ok(outcome) => outcome,
             Err(panic) => {
                 let msg = panic_message(panic.as_ref());
@@ -253,14 +267,68 @@ impl Worker {
         metrics::counter!("ringmaster_jobs_total", "outcome" => outcome).increment(1);
         self.health.record_outcome(job.id, outcome, now());
         metrics::histogram!("ringmaster_job_step_seconds").record(started.elapsed().as_secs_f64());
+        // After the job is finished and the ntfy reply sent; outside the
+        // attempt deadline (a slow speaker never makes a done job retry),
+        // bounded by `reply.speech.timeout_secs`.
+        if let Some(reply) = to_speak.filter(|_| outcome == "done")
+            && let Err(panic) = AssertUnwindSafe(self.speak(&job, reply))
+                .catch_unwind()
+                .await
+        {
+            let msg = panic_message(panic.as_ref());
+            tracing::error!(error = %msg, "speaking the reply panicked");
+        }
+    }
+
+    /// Say a final reply through Home Assistant, if `[reply.speech]` says
+    /// so. Never fails the job; problems are logged and audited.
+    async fn speak(&self, job: &Job, reply: ToSpeak) {
+        if !self.config.reply.speech.enabled {
+            return;
+        }
+        // Defence in depth, as for notifications: never a code word.
+        let text = self.agent.codes().scrub(&reply.text);
+        let spoken = crate::speech::speak(
+            &self.config,
+            self.agent.tools.as_ref(),
+            crate::speech::Reply {
+                profile: &reply.profile,
+                text: &text,
+                origin: Self::origin(job),
+                now: now(),
+            },
+        )
+        .await;
+        let outcome = spoken.outcome();
+        metrics::counter!("ringmaster_spoken_replies_total", "outcome" => outcome).increment(1);
+        let detail = match &spoken {
+            Spoken::Spoken { chars, shortened } => {
+                tracing::info!(chars, shortened, "spoke the reply");
+                json!({"outcome": outcome, "chars": chars, "shortened": shortened})
+            }
+            Spoken::Skipped(reason) => {
+                tracing::debug!(reason, "reply not spoken");
+                // Rules that never apply to this profile are not worth a
+                // row per job.
+                if *reason == "profile" {
+                    return;
+                }
+                json!({"outcome": outcome, "reason": reason})
+            }
+            Spoken::Failed(reason, error) => {
+                tracing::warn!(reason, error = %error, "could not speak the reply; it was sent to ntfy only");
+                json!({"outcome": outcome, "reason": reason, "error": error})
+            }
+        };
+        self.audit(job, "reply_spoken", detail).await;
     }
 
     /// One processing attempt, bounded by `agent.attempt_timeout_secs`. A
     /// hung attempt (a provider or MCP server that never answers) counts as
     /// a transient failure: back off and retry, until the job's max age.
-    async fn attempt(&self, job: &Job) -> &'static str {
+    async fn attempt(&self, job: &Job, to_speak: &mut Option<ToSpeak>) -> &'static str {
         let limit = Duration::from_secs(self.config.agent.attempt_timeout_secs);
-        let result = tokio::time::timeout(limit, self.process(job))
+        let result = tokio::time::timeout(limit, self.process(job, to_speak))
             .await
             .unwrap_or_else(|_| {
                 Err(JobError::Transient(format!(
@@ -310,7 +378,11 @@ impl Worker {
         Self::origin(job) + wait.min((max_age - 60).max(max_age / 2))
     }
 
-    async fn process(&self, job: &Job) -> Result<&'static str, JobError> {
+    async fn process(
+        &self,
+        job: &Job,
+        to_speak: &mut Option<ToSpeak>,
+    ) -> Result<&'static str, JobError> {
         let age = now() - Self::origin(job);
         let max_age = self.max_age(job);
         match &job.agent_state {
@@ -389,17 +461,21 @@ impl Worker {
             }
         };
         match self.agent.run(job, &req).await {
-            Ok(AgentOutcome::Final(reply)) => {
+            Ok((AgentOutcome::Final(reply), spoken)) => {
                 self.finish(job, JobStatus::Done, &reply, Kind::Result)
                     .await;
+                *to_speak = spoken.map(|text| ToSpeak {
+                    profile: job.profile.clone(),
+                    text,
+                });
                 Ok("done")
             }
-            Ok(AgentOutcome::AwaitingConfirmation) => Ok("awaiting_confirmation"),
-            Ok(AgentOutcome::Refused(msg)) => {
+            Ok((AgentOutcome::AwaitingConfirmation, _)) => Ok("awaiting_confirmation"),
+            Ok((AgentOutcome::Refused(msg), _)) => {
                 self.finish(job, JobStatus::Failed, &msg, Kind::Error).await;
                 Ok("refused")
             }
-            Ok(AgentOutcome::GaveUp(msg)) => {
+            Ok((AgentOutcome::GaveUp(msg), _)) => {
                 self.finish(job, JobStatus::Failed, &msg, Kind::Error).await;
                 Ok("gave_up")
             }

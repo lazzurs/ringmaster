@@ -344,7 +344,16 @@ impl Agent {
         }
     }
 
-    pub async fn run(&self, job: &Job, req: &Request<'_>) -> Result<AgentOutcome, AgentError> {
+    /// Run (or resume) the job's conversation. With a final reply, also
+    /// what may be said out loud (`[reply.speech]`): the model's own last
+    /// words, without Ringmaster's notes (unavailable servers, approvals,
+    /// codes, the follow-up window), and nothing for a capture the
+    /// guarantee took over.
+    pub async fn run(
+        &self,
+        job: &Job,
+        req: &Request<'_>,
+    ) -> Result<(AgentOutcome, Option<String>), AgentError> {
         let mut state = job.agent_state.clone().unwrap_or_default();
         // Once the guarantee has taken over, the model is done: later
         // attempts (a retry, an answered fallback approval) go straight to
@@ -367,13 +376,39 @@ impl Agent {
         match outcome {
             Ok(AgentOutcome::Final(t)) => {
                 let t = note(t);
-                Ok(AgentOutcome::Final(self.open_window(job, &state, t).await))
+                let spoken = self.spoken_text(&state);
+                Ok((
+                    AgentOutcome::Final(self.open_window(job, &state, t).await),
+                    spoken,
+                ))
             }
-            Ok(AgentOutcome::Refused(t)) => Ok(AgentOutcome::Refused(note(t))),
-            Ok(AgentOutcome::GaveUp(t)) => Ok(AgentOutcome::GaveUp(note(t))),
+            Ok(AgentOutcome::Refused(t)) => Ok((AgentOutcome::Refused(note(t)), None)),
+            Ok(AgentOutcome::GaveUp(t)) => Ok((AgentOutcome::GaveUp(note(t)), None)),
             Err(AgentError::Permanent(e)) => Err(AgentError::Permanent(note(e))),
-            other => other,
+            Ok(other) => Ok((other, None)),
+            Err(e) => Err(e),
         }
+    }
+
+    /// The model's final words, for `[reply.speech]`: the text of the last
+    /// assistant message. `None` when there is none, or when the capture
+    /// guarantee did not verify the model's reply (it may claim a save that
+    /// did not happen; the fallback's text is Ringmaster's, not an answer).
+    fn spoken_text(&self, state: &AgentState) -> Option<String> {
+        if state
+            .capture
+            .as_ref()
+            .is_some_and(|c| c.unverified.is_some())
+        {
+            return None;
+        }
+        let llm = self.llms.get(state.provider);
+        let text = state
+            .messages
+            .last()
+            .filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+            .map(|m| llm.reply_text(m))?;
+        (!text.trim().is_empty()).then_some(text)
     }
 
     /// Whether a new recording continues an earlier conversation

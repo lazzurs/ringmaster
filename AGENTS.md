@@ -18,6 +18,7 @@ POST /webhook (HMAC-signed multipart) -> SQLite job queue -> worker
      optionally: a local Shieldstral classifier or an LLM judge approves
      clear `confirm` passes)
   -> ntfy notification (result, problem, or Approve/Deny buttons)
+  -> optionally the final reply spoken through Home Assistant TTS (`[reply.speech]`)
 ```
 
 Jobs are durable: the conversation is saved after every step, so restarts,
@@ -30,12 +31,12 @@ outages and pending confirmations resume where they stopped.
 | `src/main.rs` | CLI: `serve`, `healthcheck`, `check-config`, `eval`; logging setup; the runtime (built by hand so `shutdown_timeout` drops stuck blocking threads) | new subcommands, `check-config` output |
 | `src/lib.rs` | `serve()`: wires config, secrets, DB (`open_db` retries and alerts instead of exiting), notifier and alert notifier, LLMs, MCP backend, worker, watchdog, HTTP; `run_service()`: runs them and shuts down within `server.shutdown_grace_secs` | start-up wiring, shutdown |
 | `src/health.rs` | `Health` (heartbeats, jobs in flight, failures, `BlockingTracker`, gauges, `/healthz` reasons, classifier/judge failure counts), `Condition`s, `AlertBook` (debounce, `alerts.json`), `Alerter`, `Watchdog` | alerts, health, gauges |
-| `src/config.rs` | TOML structs (`deny_unknown_fields`), defaults, validation, `Secrets::from_env`, `secret_from_env`, `mcp_headers`, provider resolution (`provider_settings`, `profile_llm`, `judge_llm`, `required_providers`), approval modes and backends (`ApprovalMode`, `ApprovalBackend`, `JudgeConfig`), `FollowUpConfig` | any config key |
+| `src/config.rs` | TOML structs (`deny_unknown_fields`), defaults, validation, `Secrets::from_env`, `secret_from_env`, `mcp_headers`, provider resolution (`provider_settings`, `profile_llm`, `judge_llm`, `required_providers`), approval modes and backends (`ApprovalMode`, `ApprovalBackend`, `JudgeConfig`), `FollowUpConfig`, `SpeechConfig` (`[reply.speech]`, `is_entity_id`, `parse_quiet_hours`) | any config key |
 | `src/http.rs` | axum router: webhook, `/confirm/*`, `/healthz` (in-memory health + bounded ping), `/metrics` (refreshes health gauges) | routes |
 | `src/webhook.rs` | webhook handler (bounded by `STORE_TIMEOUT`): version, signature, refuse while the DB is corrupt, dedupe, multipart, audio write (`io_permits`), delivery + job insert | webhook behaviour |
 | `src/signature.rs` | HMAC-SHA256 signing string and constant-time verify | signature format |
 | `src/db.rs` | SQLite schema (`MIGRATION_1`, `SCHEMA_VERSION`), queue (atomic claim, quarantine of unreadable jobs, requeue of orphaned `running` jobs, `defer`), confirmations, audit log, retention, follow-up links (`link_follow_up`, `Link`, `LinkRules`, `set_reply`); `DbStatus` (every statement's error class), `health_check` (fresh-connection `quick_check` + write probe), `queue_stats` | persistence, migrations, DB health |
-| `src/worker.rs` | job loop: one task per job (`InFlight`, up to `worker_concurrency`), attempt deadline, panic isolation, max age, transcribe, follow-up check (`Agent::follow_up`, deferral while waiting), run agent, retry with back-off, notify, audio retention | job lifecycle |
+| `src/worker.rs` | job loop: one task per job (`InFlight`, up to `worker_concurrency`), attempt deadline, panic isolation, max age, transcribe, follow-up check (`Agent::follow_up`, deferral while waiting), run agent, retry with back-off, notify, audio retention, the spoken reply after a finished job (`Worker::speak`, outside the attempt deadline) | job lifecycle |
 | `src/stt.rs` | whisper-server client and fallback chain | transcription |
 | `src/audio.rs` | M4A (AAC-LC) to 16 kHz mono WAV in pure Rust (symphonia + hound); `Budget` (deadline and duration checked in the decode loop) and `Decoder` (size cap, semaphore, timeout; `with_fn` for tests) | audio decoding |
 | `src/agent.rs` | provider-neutral agent loop, `AgentState`, tool discovery, planning (`plan_call`), confirmations, tool execution, the capture guarantee (`guarantee`, `run_fallback`), follow-ups (`follow_up`, `open_window`, `follow_up_text`, `asks_question`, `starts_with_phrase`) | agent behaviour |
@@ -45,6 +46,7 @@ outages and pending confirmations resume where they stopped.
 | `src/classifier.rs` | Shieldstral approval classifier: `Classifier` (request body, bounded `classify`, health reporting), `document` (also the judge's), `score_from_response`, `Verdict` | automatic approval |
 | `src/judge.rs` | LLM approval judge: `JUDGE_SYSTEM_PROMPT`, `judge_message` (the fenced `document`), `ask` (the one judge request, used by production and the eval), `parse_judge_reply` (first JSON object), `Judge` (provider/model from `[approval.judge]`, bounded `judge`, pass rule, health reporting), `JudgeError` | judge prompt, judge approval |
 | `src/tools.rs` | `ToolBackend` trait (`housekeeping`), `McpBackend` (rmcp client; sessions closed when idle `MCP_SESSION_IDLE` or dead, bounded close), `ToolOutput` (text for the model, `structured` for checks), `to_defs` (sorted, sanitised names), `check_schema` | MCP integration |
+| `src/speech.rs` | spoken replies: `speak` (profile, delay and quiet-hours checks, then presence via `render_template` and `tts.speak` via `call_action`, all under `reply.speech.timeout_secs`), `prepare` (links and markdown out, `max_chars`), `resolve` (tool names with or without the LLM API prefix), `Spoken` outcomes | spoken replies |
 | `src/confirm.rs` | `GET /confirm/{token}` page, `POST /confirm/{token}/{approve,deny}` | confirmation UX |
 | `src/notify.rs` | `Notifier` trait, ntfy client (`with_topic` for alerts), `Kind` (incl. `Alert`, `Recovered`), `LogNotifier` | notifications |
 | `src/claude.rs` | thin Anthropic Messages client (headers, usage metrics); legacy re-exports | Anthropic HTTP details |
@@ -432,6 +434,33 @@ outages and pending confirmations resume where they stopped.
       `AgentState::follow_ups` is `serde(default)` and skipped when 0;
       columns come from `MIGRATION_3`. Tests: the follow-up tests at the end
       of `tests/pipeline.rs` and in `src/db.rs`.
+
+16. **A spoken reply is extra, fixed and quiet** (`src/speech.rs`,
+    `Worker::handle`/`Worker::speak`, `Agent::run`/`spoken_text`).
+    - Off unless `reply.speech.enabled`. Only `AgentOutcome::Final` replies
+      of jobs that ended `done`, of a profile in `reply.speech.profiles`,
+      are spoken, after `finish` has stored the result and sent ntfy.
+      The text is the model's last assistant message (`Agent::spoken_text`),
+      never Ringmaster's notes (unavailable, auto-approved, code, follow-up
+      window), confirmation requests, errors, or a capture with
+      `capture.unverified` set; `Worker::speak` `scrub`s it again and
+      `speech::prepare` drops links and markdown.
+    - Ringmaster makes the call, not the model: `call_action` with
+      `reply.speech.action`, `tts_entity` and `media_player` from the
+      config, through `Agent::tools` (same MCP sessions), no policies, no
+      approval. The presence template is fixed and its entity id is
+      validated (`is_entity_id`), so config text cannot inject template
+      code.
+    - It never fails, retries or delays a job: it runs in `Worker::handle`
+      after the attempt (outside `attempt_timeout_secs`, inside
+      `catch_unwind`), bounded by `reply.speech.timeout_secs` (max 60) for
+      the tool listing, presence check and speech together. Any problem
+      (presence unreadable, server down, slow, tool missing) means no
+      speech, a warning and a `reply_spoken` audit row. A missing speech
+      server is a start-up warning (`check-config` fails), not an error.
+    - Tests: the spoken-reply tests at the end of `tests/pipeline.rs`
+      (`speech_harness`, a fake Home Assistant with `call_action` and
+      `render_template`) and `src/speech.rs`.
 
 Other behaviour to keep: `GET /confirm/*` never changes state; confirmation
 tokens are 256-bit, stored hashed (`hash_token`), single use, and expire after
