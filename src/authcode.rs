@@ -36,7 +36,7 @@ pub const MARKER_LOCKED: &str =
 /// What replaces code words heard without a trigger phrase.
 pub const MARKER_REDACTED: &str = "[redacted]";
 
-const MARKERS: [&str; 3] = [MARKER_ACCEPTED, MARKER_REJECTED, MARKER_LOCKED];
+pub const MARKERS: [&str; 3] = [MARKER_ACCEPTED, MARKER_REJECTED, MARKER_LOCKED];
 
 /// Most spoken variants one code may have (`a | b | c`).
 pub const MAX_VARIANTS: usize = 5;

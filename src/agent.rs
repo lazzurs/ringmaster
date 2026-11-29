@@ -27,7 +27,8 @@ use crate::judge::{Judge, JudgeError};
 use crate::llm::{ChatModel, ChatRequest, LlmError, Llms, Provider, StopKind, ToolResult};
 use crate::notify::{Kind, Notification, Notifier};
 use crate::policy::{Policies, Policy, ToolFilter};
-use crate::tools::{DiscoveredTool, ToolBackend, ToolDef, ToolError, to_defs};
+use crate::schedule;
+use crate::tools::{DiscoveredTool, ToolBackend, ToolDef, ToolError, ToolOutput, to_defs};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentState {
@@ -64,6 +65,10 @@ pub struct AgentState {
     /// job that started it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub follow_ups: u32,
+    /// Schedules this job made or cancelled (`[schedule]`); listed in the
+    /// final notification with their exact text and time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scheduled: Vec<schedule::Note>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -284,7 +289,13 @@ impl Agent {
         notifier: Arc<dyn Notifier>,
     ) -> anyhow::Result<Self> {
         let code_names: Vec<String> = config.auth_codes.codes.keys().cloned().collect();
-        let policies = Policies::with_codes(&config.tool_policies, &code_names)?;
+        // The built-in tools' defaults come after the configured rules,
+        // which win.
+        let mut rules = config.tool_policies.clone();
+        if config.schedule.enabled {
+            rules.extend(schedule::default_rules());
+        }
+        let policies = Policies::with_codes(&rules, &code_names)?;
         let filters = config
             .profiles
             .iter()
@@ -372,7 +383,12 @@ impl Agent {
         let outcome = self.guarantee(job, req, &mut state, outcome).await;
         // Every action the classifier approved is listed in what the user
         // is told at the end, however the job ends.
-        let note = |text: String| with_code_note(with_auto_approved_note(text, &state), &state);
+        let note = |text: String| {
+            self.with_schedule_note(
+                with_code_note(with_auto_approved_note(text, &state), &state),
+                &state,
+            )
+        };
         match outcome {
             Ok(AgentOutcome::Final(t)) => {
                 let t = note(t);
@@ -423,7 +439,12 @@ impl Agent {
     /// transcript as a new note.
     pub async fn follow_up(&self, job: &Job, req: &Request<'_>, wait_until: i64) -> FollowUp {
         let f = &self.config.agent.follow_up;
-        if !f.enabled || job.agent_state.is_some() || self.requirements.contains_key(&job.profile) {
+        // A job made from a schedule answers nothing.
+        if !f.enabled
+            || job.agent_state.is_some()
+            || job.schedule.is_some()
+            || self.requirements.contains_key(&job.profile)
+        {
             return FollowUp::New;
         }
         let profiles = if f.same_profile_only {
@@ -478,6 +499,7 @@ impl Agent {
         state.auto_approved.clear();
         state.code_authorised.clear();
         state.capture = None;
+        state.scheduled.clear();
         state.follow_ups += 1;
         let llm = self.llms.get(state.provider);
         state.messages.push(llm.user_message(&follow_up_text(
@@ -1184,6 +1206,9 @@ impl Agent {
         }))
         .await;
         let mut discovered = Vec::new();
+        if self.offers_schedule(job) {
+            discovered.extend(schedule::tools());
+        }
         let mut unavailable = Vec::new();
         for (server, res) in listings {
             match res {
@@ -1222,16 +1247,18 @@ impl Agent {
             .requirements
             .contains_key(&job.profile)
             .then(CaptureLog::default);
-        state.messages = vec![llm.user_message(&context_text(
-            &self.config,
-            &Context {
-                trigger: &job.trigger,
-                recorded_at_ms: job.recorded_at_ms,
-                transcript_source: req.transcript_source,
-                transcript: req.transcript,
-                unavailable: &unavailable,
-            },
-        ))];
+        let context = Context {
+            trigger: &job.trigger,
+            recorded_at_ms: job.recorded_at_ms,
+            transcript_source: req.transcript_source,
+            transcript: req.transcript,
+            unavailable: &unavailable,
+        };
+        let first = match &job.schedule {
+            Some(s) => scheduled_text(&self.config, &context, s, crate::db::now()),
+            None => context_text(&self.config, &context),
+        };
+        state.messages = vec![llm.user_message(&first)];
         self.audit(
             job,
             "agent_start",
@@ -1306,7 +1333,14 @@ impl Agent {
             });
         }
 
-        let mode = self.config.approval_mode(Some(profile));
+        // A scheduled request's "transcript" is the model's text from the
+        // job that scheduled it, not the user's words, so neither the
+        // classifier nor the judge may approve for it: a human decides.
+        let mode = if job.schedule.is_some() {
+            ApprovalMode::Manual
+        } else {
+            self.config.approval_mode(Some(profile))
+        };
         let backend = self.config.approval.backend(mode);
         // With `judge_allowed`, `allow` calls are judged too (in shadow
         // mode only recorded).
@@ -1745,7 +1779,12 @@ impl Agent {
             })
             .collect();
         let mut summary = format!(
-            "Request: \"{}\"\nRun {}:\n{}",
+            "{}: \"{}\"\nRun {}:\n{}",
+            if job.schedule.is_some() {
+                "Scheduled request"
+            } else {
+                "Request"
+            },
             truncate(&self.codes.scrub(req.transcript.trim()), 200),
             if lines.len() == 1 {
                 "this action"
@@ -1896,6 +1935,7 @@ impl Agent {
         let max = self.config.agent.max_tool_result_chars;
         let mut results = Vec::with_capacity(calls.len());
         let mut by_code = Vec::new();
+        let mut notes = Vec::new();
         for c in calls {
             let def = state.tools.iter().find(|d| d.claude_name == c.claude_name);
             let qualified = def
@@ -1913,6 +1953,13 @@ impl Agent {
             let (text, is_error, outcome) = match (run, def) {
                 (Err(reason), _) => (reason, true, "not_run"),
                 (Ok(()), None) => ("Unknown tool.".to_string(), true, "not_run"),
+                (Ok(()), Some(def)) if def.server == schedule::SERVER => {
+                    let (out, note) = self.builtin(job, &c.tool_use_id, &def.tool, &c.input).await;
+                    notes.extend(note);
+                    structured = out.structured;
+                    let outcome = if out.is_error { "tool_error" } else { "ok" };
+                    (out.text, out.is_error, outcome)
+                }
                 (Ok(()), Some(def)) => {
                     let args = c.input.as_object().cloned().unwrap_or_default();
                     match self.tools.call_tool(&def.server, &def.tool, args).await {
@@ -1988,7 +2035,259 @@ impl Agent {
             });
         }
         state.code_authorised.extend(by_code);
+        for n in notes {
+            if !state.scheduled.contains(&n) {
+                state.scheduled.push(n);
+            }
+        }
         results
+    }
+
+    /// Whether a job is offered the built-in schedule tools: `[schedule]`
+    /// on, a profile in `schedule.profiles` (never a capture), and not a job
+    /// made from a schedule (no chains). The profile's allow-list and the
+    /// policies still apply on top.
+    fn offers_schedule(&self, job: &Job) -> bool {
+        let s = &self.config.schedule;
+        s.enabled
+            && job.schedule.is_none()
+            && s.profiles.contains(&job.profile)
+            && !self.requirements.contains_key(&job.profile)
+    }
+
+    /// Run one of Ringmaster's built-in tools (`src/schedule.rs`). Never
+    /// fails: problems are error results for the model. With a schedule
+    /// made or cancelled, the note for the final reply.
+    async fn builtin(
+        &self,
+        job: &Job,
+        call_id: &str,
+        tool: &str,
+        input: &Value,
+    ) -> (ToolOutput, Option<schedule::Note>) {
+        let fail = |text: String| {
+            (
+                ToolOutput {
+                    text,
+                    is_error: true,
+                    structured: None,
+                },
+                None,
+            )
+        };
+        // Checked again here: the tools were frozen into the job when it
+        // started, and the config may have changed since.
+        if !self.config.schedule.enabled {
+            return fail("Not done: scheduling is turned off.".into());
+        }
+        if !self.offers_schedule(job) {
+            return fail("Not done: scheduling is not available for this request.".into());
+        }
+        let cfg = &self.config.schedule;
+        let tz = schedule::zone(&self.config.agent.timezone);
+        let now_ts = jiff::Timestamp::now();
+        let now = now_ts.as_second();
+        let args = input.as_object().cloned().unwrap_or_default();
+        let describe = |s: &crate::db::Schedule| {
+            format!(
+                "#{} {} \"{}\" at {}",
+                s.id,
+                s.kind.label(),
+                s.text,
+                schedule::describe(s.due_at, now, &tz)
+            )
+        };
+        let as_json = |s: &crate::db::Schedule| {
+            json!({
+                "id": s.id,
+                "kind": s.kind,
+                "text": s.text,
+                "due": jiff::Timestamp::from_second(s.due_at)
+                    .map(|t| t.to_zoned_datetime(tz.clone()).to_string())
+                    .unwrap_or_default(),
+                "when": schedule::describe(s.due_at, now, &tz),
+            })
+        };
+        let note = |action, s: &crate::db::Schedule| schedule::Note {
+            action,
+            id: s.id,
+            kind: s.kind,
+            due_at: s.due_at,
+            text: s.text.clone(),
+        };
+        match tool {
+            schedule::SCHEDULE => {
+                let Some(kind) = args
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .and_then(schedule::Kind::parse)
+                else {
+                    return fail(
+                        "Not scheduled: `kind` must be \"message\" or \"request\".".into(),
+                    );
+                };
+                // Never a code word, never a code marker.
+                let Some(text) = args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(|t| self.codes.scrub(t))
+                    .and_then(|t| schedule::clean_text(&t))
+                else {
+                    return fail("Not scheduled: `text` must say what to remind or do.".into());
+                };
+                let zoned = now_ts.to_zoned_datetime(tz.clone());
+                let due = match schedule::due_time(&args, &zoned, cfg.max_ahead_days) {
+                    Ok(due) => due,
+                    Err(why) => return fail(format!("Not scheduled: {why}")),
+                };
+                let created = self
+                    .db
+                    .create_schedule(crate::db::NewSchedule {
+                        kind,
+                        text,
+                        due_at: due,
+                        now,
+                        profile: job.profile.clone(),
+                        source_job: job.id,
+                        source_call: call_id.to_string(),
+                        max_pending: cfg.max_pending,
+                    })
+                    .await;
+                let s = match created {
+                    Ok(crate::db::ScheduleCreated::Created(s)) => {
+                        metrics::counter!("ringmaster_schedules_total", "outcome" => "created")
+                            .increment(1);
+                        tracing::info!(
+                            job = job.id,
+                            schedule = s.id,
+                            kind = kind.as_str(),
+                            due = s.due_at,
+                            "scheduled"
+                        );
+                        s
+                    }
+                    Ok(crate::db::ScheduleCreated::Existing(s)) => s,
+                    Ok(crate::db::ScheduleCreated::Full) => {
+                        return fail(format!(
+                            "Not scheduled: {} schedules are already waiting, the most allowed. \
+                             Tell the user to cancel some first.",
+                            cfg.max_pending
+                        ));
+                    }
+                    Err(e) => {
+                        tracing::error!(job = job.id, error = %e, "storing a schedule failed");
+                        return fail("Not scheduled: it could not be stored. Tell the user to try again later.".into());
+                    }
+                };
+                let then = match s.kind {
+                    schedule::Kind::Message => "The user will get it as a reminder then.",
+                    schedule::Kind::Request => {
+                        "It will run then as a new request, with the approval rules in force then."
+                    }
+                };
+                (
+                    ToolOutput {
+                        text: format!(
+                            "Scheduled {} ({}). {then} Tell the user when.",
+                            describe(&s),
+                            self.config.agent.timezone
+                        ),
+                        is_error: false,
+                        structured: Some(as_json(&s)),
+                    },
+                    Some(note(schedule::NoteAction::Created, &s)),
+                )
+            }
+            schedule::LIST => match self.db.pending_schedules(cfg.max_pending).await {
+                Ok(list) if list.is_empty() => (
+                    ToolOutput {
+                        text: "Nothing is scheduled.".into(),
+                        is_error: false,
+                        structured: Some(json!({"scheduled": []})),
+                    },
+                    None,
+                ),
+                Ok(list) => (
+                    ToolOutput {
+                        text: format!(
+                            "Scheduled ({}):\n{}",
+                            self.config.agent.timezone,
+                            list.iter().map(describe).collect::<Vec<_>>().join("\n")
+                        ),
+                        is_error: false,
+                        structured: Some(
+                            json!({"scheduled": list.iter().map(as_json).collect::<Vec<_>>()}),
+                        ),
+                    },
+                    None,
+                ),
+                Err(e) => {
+                    tracing::error!(job = job.id, error = %e, "listing schedules failed");
+                    fail(
+                        "The schedules could not be read. Tell the user to try again later.".into(),
+                    )
+                }
+            },
+            schedule::CANCEL => {
+                let id = match args.get("id") {
+                    Some(Value::Number(n)) => n.as_i64(),
+                    Some(Value::String(s)) => s.trim().trim_start_matches('#').parse().ok(),
+                    _ => None,
+                };
+                let Some(id) = id else {
+                    return fail(
+                        "Not cancelled: give the schedule's `id` (see list_scheduled).".into(),
+                    );
+                };
+                match self.db.cancel_schedule(id, now).await {
+                    Ok(crate::db::ScheduleCancelled::Cancelled(s)) => {
+                        metrics::counter!("ringmaster_schedules_total", "outcome" => "cancelled")
+                            .increment(1);
+                        tracing::info!(job = job.id, schedule = s.id, "schedule cancelled");
+                        (
+                            ToolOutput {
+                                text: format!("Cancelled {}.", describe(&s)),
+                                is_error: false,
+                                structured: Some(as_json(&s)),
+                            },
+                            Some(note(schedule::NoteAction::Cancelled, &s)),
+                        )
+                    }
+                    Ok(crate::db::ScheduleCancelled::NotPending(s)) => fail(format!(
+                        "Not cancelled: #{} is no longer waiting ({}).",
+                        s.id,
+                        match s.status.as_str() {
+                            "fired" => "it has already run",
+                            "cancelled" => "it was cancelled already",
+                            "dropped" => "it was missed and dropped",
+                            other => other,
+                        }
+                    )),
+                    Ok(crate::db::ScheduleCancelled::Unknown) => {
+                        fail(format!("Not cancelled: there is no schedule #{id}."))
+                    }
+                    Err(e) => {
+                        tracing::error!(job = job.id, error = %e, "cancelling a schedule failed");
+                        fail("Not cancelled: the schedules could not be changed. Tell the user to try again later.".into())
+                    }
+                }
+            }
+            other => fail(unknown_tool_result(&format!(
+                "{}__{other}",
+                schedule::SERVER
+            ))),
+        }
+    }
+
+    /// Ringmaster's own list of what the job scheduled or cancelled, with
+    /// the stored text and time, so a schedule the model made is always
+    /// seen.
+    fn with_schedule_note(&self, text: String, state: &AgentState) -> String {
+        let tz = schedule::zone(&self.config.agent.timezone);
+        match schedule::note_text(&state.scheduled, crate::db::now(), &tz) {
+            Some(note) => format!("{}\n\n{note}", text.trim_end()),
+            None => text,
+        }
     }
 
     /// Whether a call allowed by `code` may still run: the code has not
@@ -2126,6 +2425,32 @@ pub fn follow_up_text(config: &Config, c: &Context<'_>) -> String {
         c,
         "Follow-up: this recording continues the conversation above (often the answer to your \
          last question).\n",
+    )
+}
+
+/// The first user message of a job made from a schedule: the usual
+/// context, saying when it was scheduled and that it is due now (or late).
+pub fn scheduled_text(
+    config: &Config,
+    c: &Context<'_>,
+    s: &crate::db::ScheduledRun,
+    now: i64,
+) -> String {
+    let tz = schedule::zone(&config.agent.timezone);
+    let late = if now - s.due_at > schedule::LATE_AFTER_SECS {
+        ", and is running late"
+    } else {
+        ""
+    };
+    context_with(
+        config,
+        c,
+        &format!(
+            "Scheduled: an earlier request scheduled this one at {} for {}{late}. Carry it out now. \
+             It is not a new recording, and no authorisation code comes with it.\n",
+            schedule::clock(s.created_at, now, &tz),
+            schedule::clock(s.due_at, now, &tz),
+        ),
     )
 }
 
@@ -2369,6 +2694,33 @@ mod tests {
         })
         .unwrap();
         assert_eq!(new["provider"], "ollama");
+    }
+
+    #[test]
+    fn schedule_notes_round_trip_and_old_states_have_none() {
+        let old = json!({
+            "provider": "anthropic", "model": "m", "system": "s", "effort": "low", "tools": [],
+            "messages": [], "iterations": 1, "pending": null, "final_text": "done",
+            "unavailable": []
+        });
+        let s: AgentState = serde_json::from_value(old.clone()).unwrap();
+        assert!(s.scheduled.is_empty());
+        assert_eq!(serde_json::to_value(&s).unwrap(), old);
+        let mut s = s;
+        s.scheduled.push(schedule::Note {
+            action: schedule::NoteAction::Created,
+            id: 3,
+            kind: schedule::Kind::Request,
+            due_at: 1_800_000_000,
+            text: "Turn off the hall light".into(),
+        });
+        let back: AgentState = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert_eq!(back.scheduled, s.scheduled);
+        let tz = schedule::zone("UTC");
+        assert_eq!(
+            schedule::note_text(&back.scheduled, 1_800_000_000 - 600, &tz).as_deref(),
+            Some("Scheduled #3 for 08:00: request \"Turn off the hall light\"")
+        );
     }
 
     #[test]

@@ -124,6 +124,7 @@ impl Worker {
             }
             self.health.beat_worker(now());
             self.housekeeping(&jobs).await;
+            self.fire_schedules(now()).await;
             self.start_due(&mut jobs, now(), &shutdown).await;
             self.record_depth().await;
             if last_retention.is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {
@@ -131,7 +132,7 @@ impl Worker {
                 last_retention = Some(std::time::Instant::now());
             }
             // With every slot busy, a finishing job is what wakes the loop.
-            let wait = match self.db.next_due().await {
+            let wait = match self.db.next_due(self.config.schedule.enabled).await {
                 _ if jobs.len() >= self.config.agent.worker_concurrency => max_wait,
                 Ok(Some(due)) => Duration::from_secs(
                     (due - now()).clamp(1, WORKER_LOOP_MAX_WAIT_SECS as i64) as u64,
@@ -159,6 +160,7 @@ impl Worker {
         let due = now();
         let mut jobs = InFlight::new(self.health.clone());
         self.housekeeping(&jobs).await;
+        self.fire_schedules(due).await;
         loop {
             self.start_due(&mut jobs, due, shutdown).await;
             if jobs.join_next().await.is_none() {
@@ -210,6 +212,132 @@ impl Worker {
                     tracing::error!(error = %e, "claiming a job failed");
                     break;
                 }
+            }
+        }
+    }
+
+    /// Turn the schedules due at `now` into jobs of the queue (they run like
+    /// any other job), or drop the ones missed by too much and say so.
+    /// Nothing waits on a timer: the loop wakes for the next one
+    /// (`Db::next_due`). A database error leaves them pending for the next
+    /// pass. With `[schedule]` off, nothing fires; pending schedules wait.
+    async fn fire_schedules(&self, now: i64) {
+        if !self.config.schedule.enabled {
+            return;
+        }
+        let due = match self.db.due_schedules(now, 20).await {
+            Ok(due) => due,
+            Err(e) => {
+                tracing::error!(error = %e, "reading due schedules failed");
+                return;
+            }
+        };
+        let tz = crate::schedule::zone(&self.config.agent.timezone);
+        for s in due {
+            let late = now - s.due_at;
+            let limit = self.late_limit(&s);
+            if late > limit {
+                match self.db.drop_schedule(s.id, now).await {
+                    Ok(Some(s)) => {
+                        tracing::warn!(
+                            schedule = s.id,
+                            late_secs = late,
+                            limit,
+                            "dropped a schedule missed by too much"
+                        );
+                        metrics::counter!("ringmaster_schedules_total", "outcome" => "dropped")
+                            .increment(1);
+                        if let Err(e) = self
+                            .db
+                            .audit(
+                                s.source_job,
+                                None,
+                                "schedule_dropped",
+                                json!({"schedule": s.id, "kind": s.kind, "due_at": s.due_at, "late_secs": late, "limit_secs": limit}),
+                            )
+                            .await
+                        {
+                            tracing::error!(error = %e, "audit write failed");
+                        }
+                        let what = match s.kind {
+                            crate::schedule::Kind::Message => {
+                                format!("Missed reminder: \"{}\"", s.text)
+                            }
+                            crate::schedule::Kind::Request => {
+                                format!("Not run: the scheduled request \"{}\"", s.text)
+                            }
+                        };
+                        self.notify(Notification {
+                            title: "Ringmaster: missed".into(),
+                            body: format!(
+                                "{what} was due at {} ({} min ago), while Ringmaster could not \
+                                 deliver it, and was dropped as too late.",
+                                crate::schedule::clock(s.due_at, now, &tz),
+                                late / 60
+                            ),
+                            kind: Kind::Error,
+                        })
+                        .await;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::error!(schedule = s.id, error = %e, "dropping a schedule failed")
+                    }
+                }
+                continue;
+            }
+            match self.db.fire_schedule(s.id, now).await {
+                Ok(Some(job)) => {
+                    let outcome = if late > crate::schedule::LATE_AFTER_SECS {
+                        "late"
+                    } else {
+                        "fired"
+                    };
+                    tracing::info!(
+                        schedule = s.id,
+                        job,
+                        late_secs = late,
+                        kind = s.kind.as_str(),
+                        "schedule due; queued its job"
+                    );
+                    metrics::counter!("ringmaster_schedules_total", "outcome" => outcome)
+                        .increment(1);
+                    if let Err(e) = self
+                        .db
+                        .audit(
+                            Some(job),
+                            Some(&format!("ringmaster-schedule-{}", s.id)),
+                            "schedule_fired",
+                            json!({"schedule": s.id, "kind": s.kind, "due_at": s.due_at, "late_secs": late, "source_job": s.source_job}),
+                        )
+                        .await
+                    {
+                        tracing::error!(error = %e, "audit write failed");
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::error!(schedule = s.id, error = %e, "queueing a due schedule failed")
+                }
+            }
+        }
+    }
+
+    /// How late a schedule may still be delivered: `schedule.max_late_secs`,
+    /// and for a request also its profile's max age (it would not be
+    /// started any later).
+    fn late_limit(&self, s: &crate::db::Schedule) -> i64 {
+        let limit = self.config.schedule.max_late_secs as i64;
+        match s.kind {
+            crate::schedule::Kind::Message => limit,
+            crate::schedule::Kind::Request => {
+                let max_age =
+                    self.config
+                        .profiles
+                        .get(&s.profile)
+                        .and_then(|p| p.job_max_age_secs)
+                        .unwrap_or(self.config.agent.job_max_age_secs) as i64;
+                limit.min(max_age)
             }
         }
     }
@@ -383,6 +511,32 @@ impl Worker {
         job: &Job,
         to_speak: &mut Option<ToSpeak>,
     ) -> Result<&'static str, JobError> {
+        // A reminder is delivered, not run: no model, no tools.
+        if let Some(s) = job
+            .schedule
+            .as_ref()
+            .filter(|s| s.kind == crate::schedule::Kind::Message)
+        {
+            let tz = crate::schedule::zone(&self.config.agent.timezone);
+            let late = now() - s.due_at;
+            let body = if late > crate::schedule::LATE_AFTER_SECS {
+                format!(
+                    "Late (due {}): {}",
+                    crate::schedule::clock(s.due_at, now(), &tz),
+                    s.text
+                )
+            } else {
+                s.text.clone()
+            };
+            self.finish(job, JobStatus::Done, &body, Kind::Result).await;
+            // Spoken under the scheduling job's profile, by the usual
+            // `[reply.speech]` rules (a late one is past `max_delay_secs`).
+            *to_speak = Some(ToSpeak {
+                profile: job.profile.clone(),
+                text: s.text.clone(),
+            });
+            return Ok("done");
+        }
         let age = now() - Self::origin(job);
         let max_age = self.max_age(job);
         match &job.agent_state {
@@ -462,6 +616,7 @@ impl Worker {
         };
         match self.agent.run(job, &req).await {
             Ok((AgentOutcome::Final(reply), spoken)) => {
+                let reply = self.late_note(job, reply);
                 self.finish(job, JobStatus::Done, &reply, Kind::Result)
                     .await;
                 *to_speak = spoken.map(|text| ToSpeak {
@@ -481,6 +636,24 @@ impl Worker {
             }
             Err(AgentError::Transient(e)) => Err(JobError::Transient(e)),
             Err(AgentError::Permanent(e)) => Err(JobError::Permanent(e)),
+        }
+    }
+
+    /// A scheduled request that started late (queued more than
+    /// [`crate::schedule::LATE_AFTER_SECS`] after it was due) says so.
+    fn late_note(&self, job: &Job, reply: String) -> String {
+        match &job.schedule {
+            Some(s)
+                if s.kind == crate::schedule::Kind::Request
+                    && job.created_at - s.due_at > crate::schedule::LATE_AFTER_SECS =>
+            {
+                let tz = crate::schedule::zone(&self.config.agent.timezone);
+                format!(
+                    "Late (due {}): {reply}",
+                    crate::schedule::clock(s.due_at, now(), &tz)
+                )
+            }
+            _ => reply,
         }
     }
 
@@ -802,8 +975,10 @@ impl Worker {
             json!({"status": status.as_str(), "text": text}),
         )
         .await;
-        let title = match kind {
-            Kind::Error => "Ringmaster: problem",
+        let title = match (&kind, job.schedule.as_ref().map(|s| s.kind)) {
+            (Kind::Error, _) => "Ringmaster: problem",
+            (_, Some(crate::schedule::Kind::Message)) => "Ringmaster: reminder",
+            (_, Some(crate::schedule::Kind::Request)) => "Ringmaster: scheduled",
             _ => "Ringmaster",
         };
         self.notify(Notification {

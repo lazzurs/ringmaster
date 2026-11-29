@@ -74,6 +74,10 @@ pub struct Config {
     /// (`[reply.speech]`: speaking it through Home Assistant).
     #[serde(default)]
     pub reply: ReplyConfig,
+    /// `[schedule]`: Ringmaster's built-in tools for reminders and requests
+    /// that run later (`src/schedule.rs`).
+    #[serde(default)]
+    pub schedule: ScheduleConfig,
     /// Problems with individual `[[mcp_servers]]` entries. Those entries are
     /// dropped instead of stopping the service; `check-config` reports them.
     #[serde(skip)]
@@ -532,6 +536,81 @@ impl Default for SpeechConfig {
             timeout_secs: 10,
             max_delay_secs: 300,
         }
+    }
+}
+
+/// `[schedule]`: reminders and requests for later, through Ringmaster's
+/// built-in `ringmaster/*` tools. Off by default.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ScheduleConfig {
+    pub enabled: bool,
+    /// Schedules waiting at once; more are refused.
+    pub max_pending: u32,
+    /// How far ahead a schedule may be.
+    pub max_ahead_days: u32,
+    /// Profiles whose jobs get the tools (their `tools` must allow
+    /// `ringmaster/*`). Never a profile with `require`, never a job made
+    /// from a schedule.
+    pub profiles: Vec<String>,
+    /// A schedule missed by more than this (Ringmaster was down) is
+    /// dropped, and the user told, instead of delivered late. A request is
+    /// also dropped past its profile's `job_max_age_secs`.
+    pub max_late_secs: u64,
+}
+
+impl Default for ScheduleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_pending: 50,
+            max_ahead_days: 30,
+            profiles: vec!["command".into()],
+            max_late_secs: 3600,
+        }
+    }
+}
+
+/// Bounds for `[schedule]`.
+pub const MAX_SCHEDULES_PENDING: u32 = 1000;
+pub const MAX_SCHEDULE_AHEAD_DAYS: u32 = 366;
+
+impl ScheduleConfig {
+    fn validate(&self, config: &Config) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if !(1..=MAX_SCHEDULES_PENDING).contains(&self.max_pending) {
+            bail!("schedule.max_pending must be between 1 and {MAX_SCHEDULES_PENDING}");
+        }
+        if !(1..=MAX_SCHEDULE_AHEAD_DAYS).contains(&self.max_ahead_days) {
+            bail!("schedule.max_ahead_days must be between 1 and {MAX_SCHEDULE_AHEAD_DAYS}");
+        }
+        if self.max_late_secs < 60 {
+            bail!("schedule.max_late_secs must be at least 60");
+        }
+        if self.profiles.is_empty() {
+            bail!("schedule.profiles must name at least one profile");
+        }
+        let tool = format!("{}/{}", crate::schedule::SERVER, crate::schedule::SCHEDULE);
+        for name in &self.profiles {
+            let Some(p) = config.profiles.get(name) else {
+                bail!("schedule.profiles: no profile {name:?}");
+            };
+            if p.require.is_some() {
+                bail!(
+                    "schedule.profiles: profile {name:?} has `require` (a capture); it cannot schedule"
+                );
+            }
+            let filter = crate::policy::ToolFilter::new(&p.tools)
+                .with_context(|| format!("profile {name} tools"))?;
+            if !filter.allows(&tool) {
+                bail!(
+                    "schedule.profiles: profile {name:?} does not allow {tool} in its tools; add \"ringmaster/*\""
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1877,6 +1956,17 @@ impl Config {
         }
         self.validate_policies()?;
         self.reply.speech.validate(self)?;
+        self.schedule.validate(self)?;
+        if let Some(s) = self
+            .mcp_servers
+            .iter()
+            .find(|s| s.name == crate::schedule::SERVER)
+        {
+            bail!(
+                "[[mcp_servers]] name {:?} is reserved for Ringmaster's built-in tools; rename that server",
+                s.name
+            );
+        }
         let mut triggers = std::collections::HashMap::new();
         for (name, p) in &self.profiles {
             for t in &p.triggers {
@@ -2159,6 +2249,60 @@ mod tests {
         ] {
             assert!(Config::from_toml(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn schedule_settings_default_off_and_are_checked() {
+        let s = Config::from_toml("").unwrap().schedule;
+        assert!(!s.enabled);
+        assert_eq!(
+            (s.max_pending, s.max_ahead_days, s.max_late_secs),
+            (50, 30, 3600)
+        );
+        assert_eq!(s.profiles, ["command"]);
+        let profiles = "[profiles.command]\ntriggers = [\"a\"]\ntools = [\"*/*\"]\nsystem_prompt = \"c\"\n\
+            [profiles.notes]\ntriggers = [\"b\"]\ntools = [\"deck/*\"]\nsystem_prompt = \"n\"\n\
+            [profiles.capture]\ntriggers = [\"c\"]\ntools = [\"*/*\"]\nsystem_prompt = \"x\"\n\
+            [profiles.capture.require]\ntool = \"deck/add_card\"\n";
+        let with =
+            |schedule: &str| Config::from_toml(&format!("{profiles}\n[schedule]\n{schedule}"));
+        let cfg = with("enabled = true\nmax_pending = 5\nmax_ahead_days = 7\nmax_late_secs = 600")
+            .unwrap();
+        assert!(cfg.schedule.enabled);
+        assert_eq!(
+            (cfg.schedule.max_pending, cfg.schedule.max_ahead_days),
+            (5, 7)
+        );
+        for bad in [
+            "enabled = true\nmax_pending = 0",
+            "enabled = true\nmax_ahead_days = 0",
+            "enabled = true\nmax_ahead_days = 400",
+            "enabled = true\nmax_late_secs = 10",
+            "enabled = true\nprofiles = []",
+            "enabled = true\nprofiles = [\"missing\"]",
+            // Its tools do not allow ringmaster/*.
+            "enabled = true\nprofiles = [\"notes\"]",
+            // A capture never schedules.
+            "enabled = true\nprofiles = [\"capture\"]",
+            "unknown = 1",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+        // Off, the profiles are not checked.
+        assert!(with("profiles = [\"missing\"]").is_ok());
+    }
+
+    #[test]
+    fn the_built_in_server_name_is_reserved() {
+        let err = Config::from_toml(
+            "[[mcp_servers]]\nname = \"ringmaster\"\nurl = \"http://ringmaster.test/mcp\"\n",
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("reserved"), "{err:#}");
+        assert!(
+            Config::from_toml("[[mcp_servers]]\nname = \"home\"\nurl = \"http://home.test/mcp\"\n")
+                .is_ok()
+        );
     }
 
     #[test]

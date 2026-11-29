@@ -269,6 +269,26 @@ topic = "ringmaster-change-me-to-something-unguessable"
 # timeout_secs = 10                       # for the whole attempt, presence check included (1-60)
 # max_delay_secs = 300                    # not spoken this long after the recording
 
+# Do it later (off by default): "remind me in twenty minutes to take the bread
+# out", "turn off the kitchen lights in ten minutes". The command profile gets
+# Ringmaster's built-in tools ringmaster/schedule, ringmaster/list_scheduled
+# and ringmaster/cancel_scheduled (the profile's `tools` must allow them, as
+# "*/*" does; no [[mcp_servers]] entry may be called "ringmaster"). Times are
+# in agent.timezone. A reminder arrives through ntfy (and is spoken, under
+# the scheduling profile's [reply.speech] rules). A request runs as a new
+# command at that time, under the policies and Approve/Deny rules in force
+# then: scheduling approves nothing in advance, the classifier and the judge
+# never approve for a scheduled request, and a spoken authorisation code is
+# not carried over, so "code" actions cannot be scheduled. Built-in policies,
+# after yours: reminders, listing and cancelling are allowed, scheduling a
+# request needs confirmation (see the tool policies below to change that).
+# [schedule]
+# enabled = true
+# max_pending = 50        # waiting at once (1-1000)
+# max_ahead_days = 30     # how far ahead (1-366)
+# profiles = ["command"]  # whose jobs may schedule; never a capture
+# max_late_secs = 3600    # missed by more (Ringmaster down): dropped, and you are told
+
 # ---------------------------------------------------------------- MCP servers
 # Streamable HTTP endpoints on the internal compose network.
 
@@ -384,6 +404,13 @@ url = "http://nextcloud-mcp:8000/mcp"
 # match = "nextcloud/*"
 # when = { "/confirm" = "true" }
 # policy = "confirm"
+
+# With [schedule] on: let the model schedule requests without asking (the
+# request itself is still checked against these policies when it runs). The
+# default is to confirm, because the stored request is the model's wording.
+# [[tool_policies]]
+# match = "ringmaster/schedule"
+# policy = "allow"
 
 [[tool_policies]]
 match = "*/*delete*"

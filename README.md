@@ -66,6 +66,10 @@ Docker Compose.
 7. **Spoken replies** (optional). A command's final reply is also said on a
    speaker through Home Assistant's text-to-speech, while you are home and
    outside quiet hours ([spoken replies](#spoken-replies)).
+8. **Do it later** (optional). "Remind me in twenty minutes to take the
+   bread out", "turn off the kitchen lights in ten minutes": a reminder or a
+   request is stored and delivered, or run as a new command, when it is due
+   ([schedules](#do-it-later-schedules)).
 
 Jobs are durable: a restart, a sleeping Mac, an API outage or a pending
 confirmation all resume from the last saved step.
@@ -367,6 +371,11 @@ Each can also be given as `<NAME>_FILE` pointing at a file.
 | `reply.speech.max_chars` | `300` | longer replies are cut at a sentence (or word) and end with "The rest is on your phone." (40-2000) |
 | `reply.speech.timeout_secs` | `10` | limit for speaking one reply, presence check included (1-60); then it gives up and logs a warning |
 | `reply.speech.max_delay_secs` | `300` | a reply that comes later than this after the recording (a retry after an outage, a late approval) is not spoken |
+| `schedule.enabled` | `false` | offer the built-in `ringmaster/*` tools to schedule reminders and requests ([do it later](#do-it-later-schedules)) |
+| `schedule.max_pending` | `50` | schedules waiting at once; more are refused (1-1000) |
+| `schedule.max_ahead_days` | `30` | how far ahead a schedule may be (1-366) |
+| `schedule.profiles` | `["command"]` | profiles whose jobs get the tools; their `tools` must allow `ringmaster/*` (as `*/*` does); never a profile with `require` |
+| `schedule.max_late_secs` | `3600` | a schedule missed by more than this (Ringmaster was down) is dropped and you are told; a request also past its profile's `job_max_age_secs` (at least 60) |
 | `retention.audio_days` | `30` | delete recordings after this (0 keeps them) |
 | `alerts.enabled` | `true` | send operational alerts (they are always logged and on `/healthz`, `/metrics`) |
 | `alerts.ntfy_topic` | `notify.ntfy.topic` | separate ntfy topic for alerts (same server and token) |
@@ -380,7 +389,7 @@ Each can also be given as `<NAME>_FILE` pointing at a file.
 | `alerts.failure_threshold` / `alerts.failure_window_secs` | `3` / `900` | this many jobs failed, expired, quarantined or panicked within the window |
 | `notify.ntfy.url` / `.topic` | `https://ntfy.sh` / required | |
 | `notify.ntfy.action_headers` | `{}` | headers the phone sends with Approve/Deny |
-| `[[mcp_servers]]` `name`, `url`, `token_env` | | streamable HTTP MCP servers; `token_env` sends `Authorization: Bearer` |
+| `[[mcp_servers]]` `name`, `url`, `token_env` | | streamable HTTP MCP servers; `token_env` sends `Authorization: Bearer`; the name `ringmaster` is reserved for the built-in tools and refused |
 | `[[mcp_servers]]` `basic_auth` | | `{ username = "...", password_env = "VAR" }`: HTTP Basic, e.g. a Nextcloud app password; takes precedence over `token_env` |
 | `[[mcp_servers]]` `headers_env` | | `{ "X-Api-Key" = "VAR" }`: extra headers, values from environment variables |
 | `[[tool_policies]]` `match`, `policy` | | glob over `server/tool`; `allow` `confirm` `ask` `deny` `code`; first match wins (`ask` = `confirm` that the classifier or judge may never approve) |
@@ -695,6 +704,95 @@ data:
   media_player_entity_id: media_player.kitchen
   message: Testing Ringmaster's spoken replies.
 ```
+
+## Do it later (schedules)
+
+"In twenty minutes, remind me to take the bread out", "at five, tell me to
+leave", "turn the kitchen lights off in ten minutes". With `[schedule]`,
+the command profile gets three built-in tools next to the MCP ones:
+
+```toml
+[schedule]
+enabled = true
+max_pending = 50        # waiting at once
+max_ahead_days = 30
+profiles = ["command"]  # whose jobs may schedule (their tools must allow ringmaster/*)
+max_late_secs = 3600    # missed by more than this while down: dropped, and you are told
+```
+
+* `ringmaster/schedule` with `kind`, `text` and one of `at` or `in`.
+  `kind = "message"` is a reminder: at that time `text` ("Take the bread
+  out") arrives on ntfy as "Ringmaster: reminder". `kind = "request"` is
+  something to do: at that time `text` ("Turn off the kitchen lights") runs
+  as a new command. `at` is a time in `agent.timezone` ("17:00" is the next
+  17:00, "5:30 pm", "2026-12-01 08:30", or an RFC 3339 timestamp); `in` is a
+  delay ("10m", "1h30m", "2 hours", "half an hour", "PT10M", or a number of
+  minutes). The result gives the exact time, so the reply can say "At 17:00
+  I'll remind you to leave."
+* `ringmaster/list_scheduled` lists what is waiting, soonest first, with ids;
+  `ringmaster/cancel_scheduled` cancels one by id, so "cancel the heating
+  thing" works.
+* Ringmaster ends the reply with its own line for each schedule the job made
+  or cancelled, with the stored text and time (`Scheduled #3 for 17:00:
+  reminder "Take the bread out"`), so a schedule never goes unseen.
+
+**Policies.** The tools go through the profile's `tools` and
+`[[tool_policies]]` like any other, as `ringmaster/schedule`,
+`ringmaster/list_scheduled` and `ringmaster/cancel_scheduled`. After your
+rules (which come first and win), Ringmaster adds: reminders
+(`/kind = "message"`), listing and cancelling are `allow`; scheduling a
+request matches no rule, so it needs confirmation (or the judge's approval,
+which compares it with what you said). To schedule requests without a tap:
+
+```toml
+[[tool_policies]]
+match = "ringmaster/schedule"
+policy = "allow"
+```
+
+**A scheduled request is a new request, checked when it runs.** It runs as
+a job of the scheduling profile, with the policies and Approve/Deny in force
+at that time: an `allow` light switch just runs, a `confirm` unlock asks you
+then, a `deny` is refused. Scheduling approves nothing in advance. Its
+"transcript" is the text the model stored, not your words, so the classifier
+and the LLM judge never approve anything for it: every `confirm` call of a
+scheduled request asks you. A spoken authorisation code is never carried
+over, so actions behind `policy = "code"` cannot be scheduled: "disarm the
+alarm at six, code ..." stores the request without the code, and at six the
+disarm is refused (or, with `on_missing = "ask"`, asks you). A scheduled
+request gets no schedule tools (nothing schedules itself again), and is
+never taken as a [follow-up](#follow-ups) to an earlier conversation.
+
+**Why the model's words.** The recording holds the time ("in ten
+minutes") and maybe other requests, so the stored text is the model's
+rewording of what to do then. A model can be talked into scheduling
+something by what it reads (a web page, a tool result): that is why only the
+profiles in `profiles` (never a capture, never a scheduled job) may
+schedule, why requests need confirmation by default, and why the stored text
+is always shown, in the confirmation request and at the end of the reply.
+
+**Nothing waits on a timer.** Schedules are rows in the SQLite database. On
+every pass the worker loop (which wakes for the next due schedule) turns the
+due ones into ordinary jobs of the queue, so a restart loses nothing and a
+scheduled job is retried, alerted, timed out and isolated like any other.
+A reminder job sends the text to ntfy and, with
+[spoken replies](#spoken-replies), says it under the scheduling job's
+profile's rules (`reply.speech.profiles`, presence, quiet hours). Its
+`max_delay_secs` is counted from the due time, so a late reminder is not
+spoken. A request's final reply arrives as "Ringmaster: scheduled".
+
+**Missed while down.** A schedule delivered more than two minutes after it
+was due says so ("Late (due 17:00): Take the bread out"). One missed by more
+than `max_late_secs` (a request: also by more than its profile's
+`job_max_age_secs`, so a stale "turn the heating off" is not run hours late)
+is dropped, and you get "Ringmaster: missed" with its text and due time.
+With `enabled = false`, nothing is offered and nothing fires; pending
+schedules wait, and are delivered (or dropped as missed) when it is turned
+back on.
+
+Schedules are audited (`schedule_fired` on the new job, `schedule_dropped`
+on the job that scheduled it, and the `tool_call` rows) and counted
+(`ringmaster_schedules_total{outcome}`).
 
 ## Cloudflare Tunnel and Access
 
@@ -1233,7 +1331,9 @@ window that ran as a new request: `new_request`, `awaiting_confirmation`,
 `previous_failed`, `unreadable`, `unusable`, `profile`, `limit`,
 `waited_too_long`, `error`). A follow-up waiting for its conversation is
 not counted in `ringmaster_jobs_total`. Spoken replies are counted in
-`ringmaster_spoken_replies_total{outcome}` (`spoken`, `skipped`, `failed`).
+`ringmaster_spoken_replies_total{outcome}` (`spoken`, `skipped`, `failed`),
+and schedules in `ringmaster_schedules_total{outcome}` (`created`,
+`cancelled`, `fired`, `late`, `dropped`).
 
 Health gauges (refreshed by the watchdog and on every scrape):
 `ringmaster_db_healthy` (0/1), `ringmaster_db_errors_total{class}`,
@@ -1344,10 +1444,15 @@ request: the `previous` job and the `reason`),
 the `chars` said and whether it was `shortened`, `skipped` with a `reason`
 (`late`, `quiet_hours`, `empty`, `away`) or `failed` with a `reason`
 (`presence`, `unavailable`, `error`, `timeout`) and the `error`; replies of
-profiles not in `reply.speech.profiles` get no row), `retry_scheduled`, `job_finished` / `job_failed`, and `job_quarantined` for
+profiles not in `reply.speech.profiles` get no row), `schedule_fired` (on
+a job made from a schedule: the `schedule`, its `kind`, `due_at`,
+`late_secs` and `source_job`), `schedule_dropped` (on the job that
+scheduled it: a schedule missed by more than its limit), `retry_scheduled`, `job_finished` / `job_failed`, and `job_quarantined` for
 a queued job that could no longer be read. `jobs.follows`,
 `jobs.conversation`, `jobs.replied_at_ms` and `jobs.follow_up_until_ms`
-link follow-ups to their conversations.
+link follow-ups to their conversations. `schedules` holds every schedule
+(`pending`, `fired` with the `job_id` it became, `cancelled`, `dropped`);
+`jobs.schedule_id` marks the jobs made from them.
 
 The image has no shell; copy the database out to query it:
 
@@ -1378,6 +1483,11 @@ docker compose cp ringmaster:/data/ringmaster.db /tmp/ && sqlite3 /tmp/ringmaste
   fewer tools can therefore continue a conversation of one with more; keep
   the default if your profiles are a safety boundary. Policies, Approve/Deny
   and spoken codes apply to every follow-up as to any request.
+* A scheduled request is the model's wording, run later with the policies
+  in force then, always with a human for `confirm` calls and never with a
+  spoken code. Keep request scheduling on `confirm` (the default) if your
+  profiles read untrusted text such as web pages
+  ([do it later](#do-it-later-schedules)).
 * A spoken reply is heard by anyone in the room. Keep the profiles whose
   replies might be private out of `reply.speech.profiles`, and use
   `when_entity` and `quiet_hours`; the full reply is always on ntfy.
