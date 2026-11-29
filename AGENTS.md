@@ -74,6 +74,8 @@ outages and pending confirmations resume where they stopped.
 | `tests/pipeline.rs` | end-to-end tests: signed webhook to notification, real rmcp server, wiremock model APIs | any behaviour change |
 | `tests/fixtures/tone-1s.m4a` | real AAC-LC recording for decoder tests | |
 | `tests/public_repo.rs` | no private addresses or personal home directories in tracked files (invariant 20) | the public-repo check |
+| `.pre-commit-config.yaml` | pre-commit hooks (file hygiene, gitleaks, actionlint, zizmor, cargo fmt; clippy and `public_repo` on push; Conventional Commits), also run by the CI `Pre-commit` job | hooks |
+| `.gitleaks.toml` | gitleaks config: default rules, narrow allowlist of invented test values (none needed so far) | secret scanning |
 | `deploy/docker-compose.example.yml` | reference deployment (ringmaster, cloudflared, MCP servers on an internal network) | deployment changes |
 | `docs/mac-transcription.md` | whisper.cpp setup on the Mac | STT setup |
 | `docs/mac-shieldstral.md` | llama.cpp `llama-server` with Shieldstral on the Mac | classifier setup |
@@ -100,6 +102,21 @@ outages and pending confirmations resume where they stopped.
   | Test | `cargo +stable test --locked` (proxies unset) |
   | Cargo deny | `cargo deny check` (CI: `check advisories bans licenses sources`) |
   | Docker build | `docker buildx build --platform linux/amd64,linux/arm64 .` |
+  | Pre-commit | `pre-commit run --all-files` (CI skips `cargo-fmt`, the Format job, and runs `gitleaks git` over the whole history) |
+
+- Pre-commit hooks (`.pre-commit-config.yaml`): install them in every clone
+  with `pre-commit install --hook-type pre-commit --hook-type pre-push
+  --hook-type commit-msg` and commit with them running. Never use
+  `git commit --no-verify` or `git push --no-verify`, and never `SKIP=` a
+  hook to get a commit through: fix what it reports. The pre-push stage runs
+  clippy and `tests/public_repo.rs`; the commit-msg stage checks Conventional
+  Commits. Hook revisions are pinned to full commit SHAs with the tag in a
+  comment; update them with `pre-commit autoupdate --freeze`.
+- Secret scanning: gitleaks with the default rules (`.gitleaks.toml`). Its
+  allowlist stays narrow: one invented test value per entry, matched by file
+  path and exact regex (`condition = "AND"`) with a comment saying why it is
+  fake. Never allowlist a directory, a whole rule or anything that might be
+  real; a real secret is rotated and removed, not allowlisted.
 
 - Also run `cargo +stable run --quiet -- check-config --config config.example.toml`;
   it must print `ok:` and exit 0.
@@ -621,6 +638,10 @@ outages and pending confirmations resume where they stopped.
       tracked files (`CHANGELOG.md` and `LICENSE` aside). Its allow-list
       (`PRIVATE_IPV4_ALLOWED`) stays tiny, with a reason per entry. It only
       catches those shapes; everything else is on review.
+    - gitleaks (pre-commit hook and the CI `Pre-commit` job, over the whole
+      history) catches credential shapes. Test credentials are invented and
+      obviously fake; the `.gitleaks.toml` allowlist stays as narrow as
+      `PRIVATE_IPV4_ALLOWED` (see "Setup and checks").
 
 Other behaviour to keep: `GET /confirm/*` never changes state; confirmation
 tokens are 256-bit, stored hashed (`hash_token`), single use, and expire after
@@ -694,7 +715,8 @@ tokens are 256-bit, stored hashed (`hash_token`), single use, and expire after
 - Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`, ...). PR titles
   become the squash commit, so they must follow the convention too.
 - `main` is protected: squash merges only, required checks Format, Clippy,
-  Test, Cargo deny and Docker build. Branch, open a PR, wait for green.
+  Test, Cargo deny, Docker build and Pre-commit. Branch, open a PR, wait for
+  green.
 - release-please (`.github/workflows/release.yml`, `release-please-config.json`)
   keeps a release PR open. Merging it tags `vX.Y.Z`, creates the GitHub release
   and pushes `ghcr.io/lazzurs/ringmaster:X.Y.Z`, `X.Y` and `latest` for

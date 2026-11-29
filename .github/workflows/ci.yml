@@ -1,8 +1,9 @@
 name: CI
 
 # The job names below are the required status checks on main (configured in
-# branch protection, managed outside this repository). Renaming a job means
-# updating them there.
+# branch protection, managed outside this repository): Format, Clippy, Test,
+# Cargo deny, Docker build and Pre-commit. Renaming a job means updating them
+# there.
 
 on:
   pull_request:
@@ -92,3 +93,49 @@ jobs:
           build-args: RINGMASTER_VERSION=ci-${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  # The pre-commit hooks (.pre-commit-config.yaml) again, so they cannot be
+  # skipped with `git commit --no-verify`, plus a secret scan of the whole
+  # git history (the hook only sees staged changes).
+  pre-commit:
+    name: Pre-commit
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      PRE_COMMIT_VERSION: 4.7.0
+      GITLEAKS_VERSION: 8.30.1
+      # sha256 of gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz, from the
+      # release's checksums file. Update both together.
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+      # Hooks covered elsewhere: cargo-fmt is the Format job; gitleaks only
+      # scans staged changes (nothing in CI) and is replaced by the history
+      # scan below. The pre-push hooks (clippy, public_repo) do not run in the
+      # pre-commit stage; Clippy and Test run them.
+      SKIP: cargo-fmt,gitleaks
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The whole history, for gitleaks.
+          fetch-depth: 0
+      - name: Install pre-commit
+        run: pipx install "pre-commit==${PRE_COMMIT_VERSION}"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
+      - name: Run pre-commit
+        run: pre-commit run --all-files --show-diff-on-failure --color always
+      - name: Install gitleaks
+        run: |
+          tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o "$RUNNER_TEMP/$tarball" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${tarball}"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/$tarball" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP" gitleaks
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Scan the git history for secrets
+        # .gitleaks.toml is picked up from the repository root. --redact keeps
+        # a found secret out of the (public) log.
+        run: gitleaks git --redact --verbose --no-banner .

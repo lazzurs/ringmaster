@@ -1,6 +1,9 @@
 # Weekly dependency updates. Commit prefixes keep Conventional Commits:
 # Cargo and base-image updates are fix(deps) so release-please ships them;
 # Actions updates are ci(deps).
+# A 7-day cooldown keeps brand-new releases (the window in which a compromised
+# release is usually caught) out of update PRs; security updates are not
+# delayed by it.
 version: 2
 updates:
   - package-ecosystem: cargo
@@ -8,6 +11,8 @@ updates:
     schedule:
       interval: weekly
       day: monday
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     commit-message:
       prefix: fix
@@ -21,6 +26,8 @@ updates:
     schedule:
       interval: weekly
       day: monday
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: fix
       include: scope
@@ -33,6 +40,8 @@ updates:
     schedule:
       interval: weekly
       day: monday
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: ci
       include: scope

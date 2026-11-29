@@ -1,0 +1,24 @@
+# gitleaks configuration: the pre-commit hook (staged changes) and the CI
+# "Pre-commit" job (the whole git history) both read it.
+#
+# It uses gitleaks' default rules unchanged. The fake credentials in the tests
+# (`sk-test`, `sk-ant-0123456789abcdef`, `Basic dXNlcjpwYXNz`, the eval keys,
+# the confirmation token in tests/log_redaction.rs, ...) do not match any
+# default rule, so there is no allowlist yet.
+#
+# If a genuinely fake test value is ever flagged, allowlist that one value as
+# narrowly as possible: a `[[allowlists]]` entry with `condition = "AND"`, the
+# file in `paths` and the exact value in `regexes`, and a comment saying why it
+# is fake. Never allowlist a whole directory, a rule or a real secret: a real
+# secret is rotated and removed from history instead. For example:
+#
+#   [[allowlists]]
+#   description = "fake API key in the redaction test"
+#   condition = "AND"
+#   paths = ['''^tests/log_redaction\.rs$''']
+#   regexes = ['''sk-ant-api03-FAKEFAKEFAKE''']
+
+title = "ringmaster"
+
+[extend]
+useDefault = true
