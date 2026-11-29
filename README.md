@@ -63,6 +63,9 @@ Docker Compose.
 6. **Follow-ups** (optional). When a reply asks you something, a recording
    made soon after it continues that conversation instead of starting a new
    one ([follow-ups](#follow-ups)).
+7. **Spoken replies** (optional). A command's final reply is also said on a
+   speaker through Home Assistant's text-to-speech, while you are home and
+   outside quiet hours ([spoken replies](#spoken-replies)).
 
 Jobs are durable: a restart, a sleeping Mac, an API outage or a pending
 confirmation all resume from the last saved step.
@@ -353,6 +356,17 @@ Each can also be given as `<NAME>_FILE` pointing at a file.
 | `agent.follow_up.after` | `question` | `question`: only replies that ask something open the window; `any`: every reply does |
 | `agent.follow_up.max_follow_ups` | `5` | follow-ups per conversation (1-20) |
 | `agent.follow_up.new_request_phrases` | `["new request", "start over", "new conversation"]` | a recording starting with one of these starts a new conversation |
+| `reply.speech.enabled` | `false` | also say final replies through Home Assistant TTS ([spoken replies](#spoken-replies)); ntfy always gets them |
+| `reply.speech.server` | `homeassistant` | the `[[mcp_servers]]` entry of Home Assistant's MCP Server integration; if it is missing or unusable, replies are not spoken (a warning at start-up, `check-config` fails) |
+| `reply.speech.action` | `tts.speak` | the action called, with `target.entity_id = tts_entity` and `data = { media_player_entity_id, message }` |
+| `reply.speech.tts_entity` | required when enabled | the text-to-speech entity, `tts.*` |
+| `reply.speech.media_player` | required when enabled | where to speak, `media_player.*` |
+| `reply.speech.when_entity` / `when_state` | none / `home` | speak only while this entity (e.g. `person.me`) is in this state (case-insensitive); a state that cannot be read means silence |
+| `reply.speech.quiet_hours` | none | `HH:MM-HH:MM` in `agent.timezone` (may cross midnight): never speak in this window |
+| `reply.speech.profiles` | `["command"]` | profiles whose replies are spoken (a follow-up counts as its conversation's profile) |
+| `reply.speech.max_chars` | `300` | longer replies are cut at a sentence (or word) and end with "The rest is on your phone." (40-2000) |
+| `reply.speech.timeout_secs` | `10` | limit for speaking one reply, presence check included (1-60); then it gives up and logs a warning |
+| `reply.speech.max_delay_secs` | `300` | a reply that comes later than this after the recording (a retry after an outage, a late approval) is not spoken |
 | `retention.audio_days` | `30` | delete recordings after this (0 keeps them) |
 | `alerts.enabled` | `true` | send operational alerts (they are always logged and on `/healthz`, `/metrics`) |
 | `alerts.ntfy_topic` | `notify.ntfy.topic` | separate ntfy topic for alerts (same server and token) |
@@ -590,6 +604,97 @@ command profile does) work well with follow-ups. The window, continuations
 and fallbacks are audited (`follow_up_window`, `follow_up`,
 `follow_up_fallback`) and counted (`ringmaster_follow_ups_total`,
 `ringmaster_follow_up_fallbacks_total{reason}`).
+
+## Spoken replies
+
+At home it is more natural to hear the answer. With `[reply.speech]`,
+Ringmaster also says a command's final reply on a speaker through Home
+Assistant's text-to-speech. The ntfy notification is always sent too, and
+first: the spoken reply is extra, never the only copy.
+
+```toml
+[[mcp_servers]]
+name = "homeassistant"
+url = "http://homeassistant:8123/api/mcp"
+token_env = "HA_MCP_TOKEN"
+
+[reply.speech]
+enabled = true
+server = "homeassistant"                # the MCP server used to speak
+action = "tts.speak"
+tts_entity = "tts.piper"                # the TTS engine (Piper, Home Assistant Cloud, ...)
+media_player = "media_player.kitchen"   # where to speak
+when_entity = "person.me"               # optional: only speak while this is...
+when_state = "home"                     # ...in this state
+quiet_hours = "22:30-07:30"             # optional: never speak in this window (agent.timezone)
+profiles = ["command"]                  # captures stay silent ("Added: ..." is not worth saying)
+max_chars = 300                         # longer replies: a shortened version, full text on ntfy
+timeout_secs = 10                       # the whole attempt, presence check included
+max_delay_secs = 300                    # not spoken this long after the recording
+```
+
+* **Ringmaster speaks, not the model.** After the job has finished and its
+  notification has gone out, Ringmaster calls Home Assistant's
+  `call_action` tool itself, over the same MCP connection the agent uses,
+  with `action`, `target.entity_id = tts_entity` and
+  `data = { media_player_entity_id = media_player, message = <reply> }`.
+  The action and entities come only from the config; the model never sees
+  this call, cannot choose its target, and it needs no approval
+  (`[[tool_policies]]` do not apply to it, as they do not apply to any call
+  Ringmaster makes on its own behalf).
+* **What is spoken.** Only a final reply of a profile in `profiles`: the
+  model's own last words. Never an Approve/Deny request (the reply after you
+  tap Approve is spoken), an error, a "delayed" or "not saved" message,
+  "I didn't catch anything", a capture whose save could not be verified, or
+  Ringmaster's notes (unavailable servers, auto-approved actions, actions
+  authorised by a spoken code). When a reply asks you something
+  ([follow-ups](#follow-ups)), the question is spoken and the "(Waiting for
+  your answer until 14:05.)" note stays on ntfy. Links and markdown are
+  left out, list lines become sentences, and authorisation code words are
+  stripped again before anything is sent. A reply longer than `max_chars`
+  is cut at the last sentence end (or word) that fits and ends with "The
+  rest is on your phone."
+* **When.** Not during `quiet_hours` (local time in `agent.timezone`), not
+  for a reply that arrives more than `max_delay_secs` after the recording,
+  and, with `when_entity`, only while that entity is in `when_state`.
+  Presence is read through the same MCP server with Home Assistant's
+  `render_template` tool and the fixed template
+  `{{ states('person.me') }}` (entity ids are checked when the config is
+  loaded, so nothing else can get into the template).
+* **Failures are quiet.** A presence state that cannot be read, a Home
+  Assistant that is down or slow, or a missing tool means the reply is not
+  spoken and a warning is logged. The job is never failed, retried or
+  delayed by it: the ntfy reply has already been sent, and the whole attempt
+  is bounded by `timeout_secs`. Each outcome is audited (`reply_spoken`) and
+  counted (`ringmaster_spoken_replies_total{outcome}`).
+
+**Requirements.** Home Assistant's MCP Server integration with the "Home
+Assistant" LLM API exposed (2026.11 or later; it provides `call_action` and
+`render_template`), added as an `[[mcp_servers]]` entry with a long-lived
+access token (profile > Security in Home Assistant). If the integration
+exposes several LLM APIs and prefixes its tool names
+(`homeassistant__call_action`), Ringmaster finds them either way. A profile
+does not need Home Assistant in its `tools` for its replies to be spoken.
+
+**Finding the entity ids.** In Home Assistant, open Settings > Devices &
+services > Entities and search for `tts.` (your text-to-speech engines,
+e.g. `tts.piper` for Piper through Wyoming, `tts.home_assistant_cloud`) and
+for `media_player.` (speakers: voice assistants, Sonos, Google or Echo
+devices, ...). Click an entity and open its settings (the cog) to see its
+entity id; Developer tools > States lists them all too, with their current
+state. A person's entity id (`person.<name>`) is under Settings > People, or
+in the same lists; its state is `home` while Home Assistant knows they are
+at home. To try a combination before configuring it, run the action in
+Developer tools > Actions:
+
+```yaml
+action: tts.speak
+target:
+  entity_id: tts.piper
+data:
+  media_player_entity_id: media_player.kitchen
+  message: Testing Ringmaster's spoken replies.
+```
 
 ## Cloudflare Tunnel and Access
 
@@ -1127,7 +1232,8 @@ and `ringmaster_follow_up_fallbacks_total{reason}` (recordings inside a
 window that ran as a new request: `new_request`, `awaiting_confirmation`,
 `previous_failed`, `unreadable`, `unusable`, `profile`, `limit`,
 `waited_too_long`, `error`). A follow-up waiting for its conversation is
-not counted in `ringmaster_jobs_total`.
+not counted in `ringmaster_jobs_total`. Spoken replies are counted in
+`ringmaster_spoken_replies_total{outcome}` (`spoken`, `skipped`, `failed`).
 
 Health gauges (refreshed by the watchdog and on every scrape):
 `ringmaster_db_healthy` (0/1), `ringmaster_db_errors_total{class}`,
@@ -1234,7 +1340,11 @@ whether it asked a question), `follow_up` (on the follow-up's job: the job
 it `follows`, the `conversation`'s first job, `follow_ups` so far),
 `follow_up_fallback` (a recording inside a window that ran as a new
 request: the `previous` job and the `reason`),
-`retry_scheduled`, `job_finished` / `job_failed`, and `job_quarantined` for
+`reply_spoken` (a final reply and `[reply.speech]`: `outcome` `spoken` with
+the `chars` said and whether it was `shortened`, `skipped` with a `reason`
+(`late`, `quiet_hours`, `empty`, `away`) or `failed` with a `reason`
+(`presence`, `unavailable`, `error`, `timeout`) and the `error`; replies of
+profiles not in `reply.speech.profiles` get no row), `retry_scheduled`, `job_finished` / `job_failed`, and `job_quarantined` for
 a queued job that could no longer be read. `jobs.follows`,
 `jobs.conversation`, `jobs.replied_at_ms` and `jobs.follow_up_until_ms`
 link follow-ups to their conversations.
@@ -1268,6 +1378,9 @@ docker compose cp ringmaster:/data/ringmaster.db /tmp/ && sqlite3 /tmp/ringmaste
   fewer tools can therefore continue a conversation of one with more; keep
   the default if your profiles are a safety boundary. Policies, Approve/Deny
   and spoken codes apply to every follow-up as to any request.
+* A spoken reply is heard by anyone in the room. Keep the profiles whose
+  replies might be private out of `reply.speech.profiles`, and use
+  `when_entity` and `quiet_hours`; the full reply is always on ntfy.
 * The transcript is untrusted input. The capture profile only has Deck
   tools, so even "unlock the door" said in capture mode becomes a card.
 * With `require`, a capture never reports a success Ringmaster could not

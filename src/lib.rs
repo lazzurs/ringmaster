@@ -22,6 +22,7 @@ pub mod llm;
 pub mod notify;
 pub mod policy;
 pub mod signature;
+pub mod speech;
 pub mod stt;
 pub mod tools;
 pub mod webhook;

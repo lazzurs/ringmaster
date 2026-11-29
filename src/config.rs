@@ -70,6 +70,10 @@ pub struct Config {
     pub auth_codes: AuthCodesConfig,
     #[serde(default)]
     pub profiles: BTreeMap<String, ProfileConfig>,
+    /// What happens with a job's reply besides the ntfy notification
+    /// (`[reply.speech]`: speaking it through Home Assistant).
+    #[serde(default)]
+    pub reply: ReplyConfig,
     /// Problems with individual `[[mcp_servers]]` entries. Those entries are
     /// dropped instead of stopping the service; `check-config` reports them.
     #[serde(skip)]
@@ -465,6 +469,188 @@ pub enum FollowUpAfter {
     Question,
     /// Every reply.
     Any,
+}
+
+/// `[reply]`: what else happens with a final reply (it always goes to ntfy).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ReplyConfig {
+    pub speech: SpeechConfig,
+}
+
+/// `[reply.speech]`: speak final replies through Home Assistant TTS, in
+/// addition to ntfy. Ringmaster makes the call itself after the job, with
+/// the fixed action and entities below; the model never chooses them. Off
+/// by default.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SpeechConfig {
+    pub enabled: bool,
+    /// The `[[mcp_servers]]` entry of Home Assistant's MCP Server
+    /// integration (its `call_action` and `render_template` tools).
+    pub server: String,
+    /// The action that speaks, `<domain>.<action>`; it gets `target.entity_id
+    /// = tts_entity` and `data = { media_player_entity_id, message }`.
+    pub action: String,
+    /// The text-to-speech entity (`tts.*`).
+    pub tts_entity: String,
+    /// Where to speak (`media_player.*`).
+    pub media_player: String,
+    /// Speak only while this entity's state is `when_state` (e.g. a
+    /// `person.*` being `home`). An unreadable state means silence.
+    pub when_entity: Option<String>,
+    pub when_state: String,
+    /// `HH:MM-HH:MM` in `agent.timezone` (may cross midnight): never speak
+    /// in this window.
+    pub quiet_hours: Option<String>,
+    /// Profiles whose replies are spoken (the profile a follow-up runs as).
+    pub profiles: Vec<String>,
+    /// Longer replies are cut at a sentence (or word) boundary; ntfy keeps
+    /// the full text.
+    pub max_chars: usize,
+    /// Everything Ringmaster does to speak one reply (presence check
+    /// included) must finish within this; then it gives up and logs.
+    pub timeout_secs: u64,
+    /// Do not speak a reply that comes more than this long after the
+    /// recording (a retry after an outage, a late approval).
+    pub max_delay_secs: u64,
+}
+
+impl Default for SpeechConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            server: "homeassistant".into(),
+            action: "tts.speak".into(),
+            tts_entity: String::new(),
+            media_player: String::new(),
+            when_entity: None,
+            when_state: "home".into(),
+            quiet_hours: None,
+            profiles: vec!["command".into()],
+            max_chars: 300,
+            timeout_secs: 10,
+            max_delay_secs: 300,
+        }
+    }
+}
+
+/// Upper bound for `reply.speech.timeout_secs`: the job's worker slot is
+/// held while it speaks.
+pub const MAX_SPEECH_TIMEOUT_SECS: u64 = 60;
+/// Bounds for `reply.speech.max_chars`.
+pub const MIN_SPEECH_CHARS: usize = 40;
+pub const MAX_SPEECH_CHARS: usize = 2000;
+
+impl SpeechConfig {
+    /// The quiet window as minutes after local midnight, `(start, end)`.
+    pub fn quiet_window(&self) -> Option<(u16, u16)> {
+        self.quiet_hours
+            .as_deref()
+            .and_then(|q| parse_quiet_hours(q).ok())
+    }
+
+    fn validate(&self, config: &Config) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.server.trim().is_empty() {
+            bail!("reply.speech.server must name an [[mcp_servers]] entry");
+        }
+        if !is_action(&self.action) {
+            bail!(
+                "reply.speech.action {:?} must be \"<domain>.<action>\" (lowercase), e.g. \"tts.speak\"",
+                self.action
+            );
+        }
+        for (key, value, domain) in [
+            ("tts_entity", &self.tts_entity, Some("tts")),
+            ("media_player", &self.media_player, Some("media_player")),
+        ]
+        .into_iter()
+        .chain(self.when_entity.as_ref().map(|e| ("when_entity", e, None)))
+        {
+            if !is_entity_id(value) {
+                bail!(
+                    "reply.speech.{key} {value:?} must be a Home Assistant entity id (lowercase \"<domain>.<name>\")"
+                );
+            }
+            if let Some(d) = domain
+                && value.split('.').next() != Some(d)
+            {
+                bail!("reply.speech.{key} {value:?} must be a {d}.* entity");
+            }
+        }
+        if self.when_entity.is_some() && self.when_state.trim().is_empty() {
+            bail!("reply.speech.when_state must not be empty");
+        }
+        if let Some(q) = &self.quiet_hours {
+            parse_quiet_hours(q).context("reply.speech.quiet_hours")?;
+        }
+        if self.profiles.is_empty() {
+            bail!("reply.speech.profiles must name at least one profile");
+        }
+        for p in &self.profiles {
+            if !config.profiles.contains_key(p) {
+                bail!("reply.speech.profiles: no profile {p:?}");
+            }
+        }
+        if !(MIN_SPEECH_CHARS..=MAX_SPEECH_CHARS).contains(&self.max_chars) {
+            bail!(
+                "reply.speech.max_chars must be between {MIN_SPEECH_CHARS} and {MAX_SPEECH_CHARS}"
+            );
+        }
+        if !(1..=MAX_SPEECH_TIMEOUT_SECS).contains(&self.timeout_secs) {
+            bail!("reply.speech.timeout_secs must be between 1 and {MAX_SPEECH_TIMEOUT_SECS}");
+        }
+        if self.max_delay_secs == 0 {
+            bail!("reply.speech.max_delay_secs must be at least 1");
+        }
+        Ok(())
+    }
+}
+
+/// A Home Assistant entity id: `<domain>.<object_id>`, lowercase letters,
+/// digits and `_`. Nothing else, so it is safe inside a fixed template.
+pub fn is_entity_id(s: &str) -> bool {
+    let ok = |p: &str| {
+        !p.is_empty()
+            && p.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    };
+    matches!(s.split_once('.'), Some((d, o)) if ok(d) && ok(o))
+}
+
+/// A Home Assistant action, `<domain>.<action>`.
+fn is_action(s: &str) -> bool {
+    is_entity_id(s)
+}
+
+/// `"22:30-07:30"` as minutes after midnight. Start and end must differ;
+/// the window may cross midnight.
+pub fn parse_quiet_hours(s: &str) -> Result<(u16, u16)> {
+    let clock = |t: &str| -> Result<u16> {
+        let (h, m) = t
+            .trim()
+            .split_once(':')
+            .with_context(|| format!("{t:?} is not HH:MM"))?;
+        let (h, m): (u16, u16) = (
+            h.parse().with_context(|| format!("{t:?} is not HH:MM"))?,
+            m.parse().with_context(|| format!("{t:?} is not HH:MM"))?,
+        );
+        if h > 23 || m > 59 || t.trim().len() != 5 {
+            bail!("{t:?} is not HH:MM (00:00 to 23:59)");
+        }
+        Ok(h * 60 + m)
+    };
+    let (a, b) = s
+        .split_once('-')
+        .with_context(|| format!("{s:?} is not \"HH:MM-HH:MM\""))?;
+    let (a, b) = (clock(a)?, clock(b)?);
+    if a == b {
+        bail!("{s:?} is empty (start and end are the same)");
+    }
+    Ok((a, b))
 }
 
 /// Upper bound for `agent.follow_up.window_secs`.
@@ -1250,6 +1436,7 @@ impl Config {
         let mut cfg: Config = toml::from_str(text).context("parsing config")?;
         cfg.prune_mcp_servers();
         cfg.validate()?;
+        cfg.check_speech_server();
         Ok(cfg)
     }
 
@@ -1620,6 +1807,20 @@ impl Config {
         self.mcp_warnings = warnings;
     }
 
+    /// `[reply.speech]` naming a server that is not configured (or was
+    /// dropped as unusable) is a warning, like a bad `[[mcp_servers]]`
+    /// entry: the service runs, replies are not spoken, `check-config`
+    /// fails.
+    fn check_speech_server(&mut self) {
+        let s = &self.reply.speech;
+        if s.enabled && !self.mcp_servers.iter().any(|m| m.name == s.server) {
+            self.mcp_warnings.push(format!(
+                "reply.speech.server {:?} is not a usable [[mcp_servers]] entry; replies are not spoken",
+                s.server
+            ));
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         jiff::tz::TimeZone::get(&self.agent.timezone)
             .with_context(|| format!("unknown agent.timezone {:?}", self.agent.timezone))?;
@@ -1675,6 +1876,7 @@ impl Config {
             bail!("alerts.ntfy_topic must not be empty (leave it out to use notify.ntfy.topic)");
         }
         self.validate_policies()?;
+        self.reply.speech.validate(self)?;
         let mut triggers = std::collections::HashMap::new();
         for (name, p) in &self.profiles {
             for t in &p.triggers {

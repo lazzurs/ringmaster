@@ -239,6 +239,36 @@ topic = "ringmaster-change-me-to-something-unguessable"
 # CF-Access-Client-Id = "xxxx.access"
 # CF-Access-Client-Secret = "yyyy"
 
+# Spoken replies (off by default): Ringmaster also says a command's final
+# reply through Home Assistant's text-to-speech. ntfy always gets it too, and
+# first. Ringmaster makes this call itself after the job, with the fixed
+# action and entities below (the model never chooses them, it needs no
+# approval and [[tool_policies]] do not apply). Only final replies are
+# spoken, never Approve/Deny requests, errors or Ringmaster's notes; links
+# and markdown are left out. Anything that does not work (Home Assistant
+# down or slow, a presence state that cannot be read) means silence and a
+# warning in the log. Needs an [[mcp_servers]] entry for Home Assistant's
+# MCP Server integration (2026.11+, "Home Assistant" LLM API exposed), e.g.
+#   [[mcp_servers]]
+#   name = "homeassistant"
+#   url = "http://homeassistant:8123/api/mcp"
+#   token_env = "HA_MCP_TOKEN"
+# Entity ids: Settings > Devices & services > Entities, search "tts." and
+# "media_player." (or Developer tools > States).
+# [reply.speech]
+# enabled = true
+# server = "homeassistant"                # the [[mcp_servers]] entry
+# action = "tts.speak"
+# tts_entity = "tts.piper"                # the TTS engine (Piper, Cloud, ...)
+# media_player = "media_player.kitchen"   # where to speak
+# when_entity = "person.me"               # optional: only while this entity...
+# when_state = "home"                     # ...is in this state
+# quiet_hours = "22:30-07:30"             # optional: never in this window (agent.timezone)
+# profiles = ["command"]                  # captures stay silent
+# max_chars = 300                         # longer replies are shortened (40-2000)
+# timeout_secs = 10                       # for the whole attempt, presence check included (1-60)
+# max_delay_secs = 300                    # not spoken this long after the recording
+
 # ---------------------------------------------------------------- MCP servers
 # Streamable HTTP endpoints on the internal compose network.
 

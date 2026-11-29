@@ -3333,11 +3333,22 @@ struct ActionArgs {
     /// The action to call, e.g. 'light.turn_on'.
     action: String,
     target: Option<Target>,
+    data: Option<Value>,
+}
+
+/// Home Assistant's `render_template` arguments.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct TemplateArgs {
+    template: String,
 }
 
 #[derive(Clone)]
 struct Ha {
     calls: Arc<Mutex<Vec<String>>>,
+    /// What `render_template` renders; `None`: an error result.
+    rendered: Arc<Mutex<Option<String>>>,
+    /// How long `call_action` takes.
+    delay: Arc<Mutex<Duration>>,
 }
 
 #[tool_router]
@@ -3347,14 +3358,33 @@ impl Ha {
         &self,
         Parameters(a): Parameters<ActionArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let delay = *self.delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         let entity = a.target.map(|t| t.entity_id).unwrap_or_default();
+        let data = a.data.map(|d| format!(" {d}")).unwrap_or_default();
         self.calls
             .lock()
             .unwrap()
-            .push(format!("{} {entity}", a.action));
+            .push(format!("{} {entity}{data}", a.action));
         Ok(CallToolResult::success(vec![ContentBlock::text(
             "{\"success\": true}",
         )]))
+    }
+
+    #[tool(description = "Render a Home Assistant template")]
+    async fn render_template(
+        &self,
+        Parameters(a): Parameters<TemplateArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("render_template {}", a.template));
+        let rendered = self.rendered.lock().unwrap().clone();
+        Ok(match rendered {
+            Some(r) => CallToolResult::success(vec![ContentBlock::text(r)]),
+            None => CallToolResult::error(vec![ContentBlock::text("template error")]),
+        })
     }
 }
 
@@ -3365,12 +3395,20 @@ impl ServerHandler for Ha {
     }
 }
 
-/// A Home Assistant-like MCP server ("homeassistant") with `call_action`.
+/// A Home Assistant-like MCP server ("homeassistant") with `call_action`
+/// and `render_template`.
 async fn start_ha() -> (McpServerConfig, Arc<Mutex<Vec<String>>>, CancellationToken) {
-    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (cfg, ha, ct) = start_ha_server().await;
+    (cfg, ha.calls, ct)
+}
+
+async fn start_ha_server() -> (McpServerConfig, Ha, CancellationToken) {
     let ha = Ha {
-        calls: calls.clone(),
+        calls: Arc::new(Mutex::new(Vec::new())),
+        rendered: Arc::new(Mutex::new(Some("home".into()))),
+        delay: Arc::new(Mutex::new(Duration::ZERO)),
     };
+    let handle = ha.clone();
     let ct = CancellationToken::new();
     let service = StreamableHttpService::new(
         move || Ok(ha.clone()),
@@ -3392,7 +3430,7 @@ async fn start_ha() -> (McpServerConfig, Arc<Mutex<Vec<String>>>, CancellationTo
         url: format!("http://{addr}/mcp"),
         ..Default::default()
     };
-    (cfg, calls, ct)
+    (cfg, handle, ct)
 }
 
 const HOUSE: &str = "alarm_control_panel.64_104058";
@@ -5864,4 +5902,280 @@ async fn a_code_in_a_follow_up_is_stripped_and_authorises_only_that_job() {
         assert_no_code("notification", &n.body);
     }
     assert_no_code("database", &database_dump(h));
+}
+
+// ------------------------------------------------------------ spoken replies
+
+/// `[reply.speech]` on, speaking on a placeholder player while `person.me`
+/// is home, plus `extra` speech keys; the test config otherwise (one job at
+/// a time, `agent` added to `[agent]`).
+fn speech_config(agent: &str, extra: &str) -> String {
+    format!(
+        "{}\n[reply.speech]\nenabled = true\ntts_entity = \"tts.example\"\n\
+         media_player = \"media_player.kitchen\"\nwhen_entity = \"person.me\"\n{extra}\n",
+        config_agent(&format!("worker_concurrency = 1\n{agent}"))
+    )
+}
+
+struct SpeechHarness {
+    h: Harness,
+    ha: Ha,
+    _ha_stop: CancellationToken,
+}
+
+async fn speech_harness(config: &str, turns: Vec<Value>) -> SpeechHarness {
+    let (cfg, ha, ha_stop) = start_ha_server().await;
+    let h = harness_config(config, turns, None, move |home| vec![home, cfg]).await;
+    SpeechHarness {
+        h,
+        ha,
+        _ha_stop: ha_stop,
+    }
+}
+
+const PRESENCE: &str = "render_template {{ states('person.me') }}";
+
+fn spoke(message: &str) -> String {
+    format!(
+        "tts.speak tts.example {}",
+        json!({"media_player_entity_id": "media_player.kitchen", "message": message})
+    )
+}
+
+fn ha_calls(s: &SpeechHarness) -> Vec<String> {
+    s.ha.calls.lock().unwrap().clone()
+}
+
+#[tokio::test]
+async fn a_command_at_home_is_answered_on_the_speaker_and_on_ntfy() {
+    let s = speech_harness(
+        &speech_config("", ""),
+        vec![
+            tool_use_turn(
+                "toolu_1",
+                "home__set_light",
+                json!({"name": "kitchen", "on": true}),
+            ),
+            final_turn("The kitchen light is on."),
+        ],
+    )
+    .await;
+    let h = &s.h;
+    queue_command(h, "rec-1", "turn on the kitchen light").await;
+    tick(h).await;
+
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].body, "The kitchen light is on.");
+    assert_eq!(notes[0].kind, Kind::Result);
+    assert_eq!(
+        ha_calls(&s),
+        vec![PRESENCE.to_string(), spoke("The kitchen light is on.")]
+    );
+    let a = &audit_of(h, "reply_spoken").await[0];
+    assert_eq!(a["outcome"], "spoken");
+    assert_eq!(a["shortened"], false);
+    assert_eq!(
+        h.db.get_job(1).await.unwrap().unwrap().status,
+        JobStatus::Done
+    );
+}
+
+#[tokio::test]
+async fn away_or_in_quiet_hours_the_reply_goes_to_ntfy_only() {
+    // Away.
+    let s = speech_harness(&speech_config("", ""), vec![final_turn("Done, all off.")]).await;
+    *s.ha.rendered.lock().unwrap() = Some("not_home".into());
+    queue_command(&s.h, "rec-away", "turn everything off").await;
+    tick(&s.h).await;
+    assert_eq!(s.h.notes.take()[0].body, "Done, all off.");
+    assert_eq!(ha_calls(&s), vec![PRESENCE.to_string()]);
+    let a = &audit_of(&s.h, "reply_spoken").await[0];
+    assert_eq!(
+        (&a["outcome"], &a["reason"]),
+        (&json!("skipped"), &json!("away"))
+    );
+
+    // Quiet hours (a window around now in the agent's time zone): Home
+    // Assistant is not even asked.
+    let tz = jiff::tz::TimeZone::get("Europe/Dublin").unwrap();
+    let t = |mins: i64| {
+        (jiff::Timestamp::now() + jiff::SignedDuration::from_mins(mins))
+            .to_zoned_datetime(tz.clone())
+            .strftime("%H:%M")
+            .to_string()
+    };
+    let quiet = format!("quiet_hours = \"{}-{}\"", t(-60), t(60));
+    let s = speech_harness(
+        &speech_config("", &quiet),
+        vec![final_turn("Done, all off.")],
+    )
+    .await;
+    queue_command(&s.h, "rec-quiet", "turn everything off").await;
+    tick(&s.h).await;
+    assert_eq!(s.h.notes.take()[0].body, "Done, all off.");
+    assert!(ha_calls(&s).is_empty(), "{:?}", ha_calls(&s));
+    let a = &audit_of(&s.h, "reply_spoken").await[0];
+    assert_eq!(a["reason"], "quiet_hours");
+}
+
+#[tokio::test]
+async fn an_unreadable_presence_state_means_silence() {
+    let s = speech_harness(&speech_config("", ""), vec![final_turn("Done.")]).await;
+    *s.ha.rendered.lock().unwrap() = None;
+    queue_command(&s.h, "rec-1", "lights off").await;
+    tick(&s.h).await;
+    assert_eq!(s.h.notes.take()[0].body, "Done.");
+    assert_eq!(ha_calls(&s), vec![PRESENCE.to_string()]);
+    let a = &audit_of(&s.h, "reply_spoken").await[0];
+    assert_eq!(
+        (&a["outcome"], &a["reason"]),
+        (&json!("failed"), &json!("presence"))
+    );
+}
+
+#[tokio::test]
+async fn home_assistant_down_or_slow_never_holds_up_or_fails_the_reply() {
+    // Down: the reply arrives as normal and the job is done.
+    let h = harness_config(
+        &speech_config("", ""),
+        vec![final_turn("The kitchen light is on.")],
+        None,
+        |home| vec![home, dead_server("homeassistant")],
+    )
+    .await;
+    queue_command(&h, "rec-down", "turn on the kitchen light").await;
+    tick(&h).await;
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    // The agent skipped the server too, and says so on ntfy.
+    assert_eq!(
+        notes[0].body,
+        "The kitchen light is on.\n\nUnavailable: homeassistant. You said: \"turn on the kitchen light\""
+    );
+    assert_eq!(
+        h.db.get_job(1).await.unwrap().unwrap().status,
+        JobStatus::Done
+    );
+    let a = &audit_of(&h, "reply_spoken").await[0];
+    assert_eq!(
+        (&a["outcome"], &a["reason"]),
+        (&json!("failed"), &json!("unavailable"))
+    );
+
+    // Slow: given up after `timeout_secs`, not retried.
+    let s = speech_harness(
+        &speech_config("", "timeout_secs = 1"),
+        vec![final_turn("The kitchen light is on.")],
+    )
+    .await;
+    *s.ha.delay.lock().unwrap() = Duration::from_secs(30);
+    queue_command(&s.h, "rec-slow", "turn on the kitchen light").await;
+    let started = std::time::Instant::now();
+    tick(&s.h).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(s.h.notes.take()[0].body, "The kitchen light is on.");
+    let job = s.h.db.get_job(1).await.unwrap().unwrap();
+    assert_eq!((job.status, job.attempts), (JobStatus::Done, 1));
+    let a = &audit_of(&s.h, "reply_spoken").await[0];
+    assert_eq!(
+        (&a["outcome"], &a["reason"]),
+        (&json!("failed"), &json!("timeout"))
+    );
+}
+
+#[tokio::test]
+async fn a_question_is_spoken_without_the_waiting_note() {
+    let config = format!(
+        "{}\n[agent.follow_up]\nenabled = true\n",
+        speech_config("", "")
+    );
+    let s = speech_harness(&config, vec![final_turn("Which light, kitchen or hall?")]).await;
+    queue_command(&s.h, "rec-ask", "turn on the light").await;
+    tick(&s.h).await;
+    let notes = s.h.notes.take();
+    assert!(
+        notes[0]
+            .body
+            .starts_with("Which light, kitchen or hall?\n\n(Waiting for your answer until "),
+        "{}",
+        notes[0].body
+    );
+    assert_eq!(
+        ha_calls(&s),
+        vec![PRESENCE.to_string(), spoke("Which light, kitchen or hall?")]
+    );
+}
+
+#[tokio::test]
+async fn notes_links_and_long_replies_are_not_spoken_in_full() {
+    let long = "The heating is at twenty degrees. The hall light is on. The garage \
+                door is closed, the porch light is off and the kettle has boiled.";
+    let s = speech_harness(
+        &speech_config("", "max_chars = 60"),
+        vec![final_turn(&format!(
+            "{long}\nDetails: https://ring.test/confirm/abcdef"
+        ))],
+    )
+    .await;
+    queue_command(&s.h, "rec-1", "status").await;
+    tick(&s.h).await;
+    let notes = s.h.notes.take();
+    assert!(notes[0].body.contains("https://ring.test/confirm/abcdef"));
+    assert_eq!(
+        ha_calls(&s),
+        vec![
+            PRESENCE.to_string(),
+            spoke(&format!(
+                "The heating is at twenty degrees. The hall light is on. {}",
+                ringmaster::speech::SHORTENED_NOTE
+            ))
+        ]
+    );
+    assert_eq!(audit_of(&s.h, "reply_spoken").await[0]["shortened"], true);
+}
+
+#[tokio::test]
+async fn confirmation_requests_and_other_profiles_are_never_spoken() {
+    // A confirmation request is not a reply; the reply after Approve is.
+    let s = speech_harness(
+        &speech_config("", ""),
+        vec![
+            tool_use_turn("toolu_1", "home__unlock_door", json!({"door": "front"})),
+            final_turn("The front door is unlocked."),
+        ],
+    )
+    .await;
+    let h = &s.h;
+    queue_command(h, "rec-1", "unlock the front door").await;
+    tick(h).await;
+    let notes = h.notes.take();
+    assert!(matches!(notes[0].kind, Kind::Confirm { .. }), "{notes:?}");
+    assert!(ha_calls(&s).is_empty(), "{:?}", ha_calls(&s));
+    let (status, _) = send(
+        h,
+        Request::post(button(&notes[0], true))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    tick(h).await;
+    assert_eq!(h.notes.take()[0].body, "The front door is unlocked.");
+    assert_eq!(
+        ha_calls(&s),
+        vec![PRESENCE.to_string(), spoke("The front door is unlocked.")]
+    );
+
+    // The capture profile is not in `profiles` (default ["command"]).
+    let s = speech_harness(&speech_config("", ""), vec![final_turn("Noted.")]).await;
+    queue_on(&s.h, "rec-2", "single-click-hold", "note this").await;
+    tick(&s.h).await;
+    assert_eq!(s.h.notes.take()[0].body, "Noted.");
+    assert!(ha_calls(&s).is_empty(), "{:?}", ha_calls(&s));
+    assert!(audit_of(&s.h, "reply_spoken").await.is_empty());
 }

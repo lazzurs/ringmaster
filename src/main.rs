@@ -354,6 +354,27 @@ async fn run(cli: Cli) -> ExitCode {
                         f.max_follow_ups
                     );
                 }
+                let s = &c.reply.speech;
+                if s.enabled {
+                    let when = s
+                        .when_entity
+                        .as_ref()
+                        .map(|e| format!(" while {e} is {:?}", s.when_state))
+                        .unwrap_or_default();
+                    let quiet = s
+                        .quiet_hours
+                        .as_ref()
+                        .map(|q| format!(", not {q}"))
+                        .unwrap_or_default();
+                    println!(
+                        "  spoken replies: {} via {} ({} on {}) for {}{when}{quiet}",
+                        s.action,
+                        s.server,
+                        s.tts_entity,
+                        s.media_player,
+                        s.profiles.join(", ")
+                    );
+                }
                 ExitCode::SUCCESS
             }
             Err(e) => {
