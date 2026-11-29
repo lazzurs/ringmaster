@@ -485,8 +485,8 @@ impl<'a> Runner<'a> {
         let suite_forbid = MatchSet::new(&fx.agent.forbid)?;
         let lookups = MatchSet::new(&fx.agent.lookups)?;
         for case in &fx.agent.cases {
-            let (profile, _) = fx
-                .profile_for(&case.gesture)
+            let profile = fx
+                .profile_of(&case.gesture, &case.transcript)
                 .ok_or_else(|| anyhow!("no profile for {}", case.gesture))?;
             let setup = self.setup(profile, n)?;
             let matchers = AgentMatchers {

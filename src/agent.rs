@@ -449,7 +449,9 @@ impl Agent {
         {
             return FollowUp::New;
         }
-        let profiles = if f.same_profile_only {
+        // A keyword that chose the profile is meant: such a job continues
+        // only a conversation of that profile.
+        let profiles = if f.same_profile_only || job.keyword.is_some() {
             vec![job.profile.clone()]
         } else {
             self.config
@@ -3124,6 +3126,8 @@ mod tests {
         assert!(text.contains("Unavailable right now (their tools are missing; say so if the request needs them): home\n"));
         assert!(text.ends_with("</context>\n<transcript>\npause the TV\n</transcript>"));
         let profile = ProfileConfig {
+            keywords: Vec::new(),
+            keyword_gestures: Vec::new(),
             triggers: vec![],
             system_prompt: " Command mode. ".into(),
             tools: vec![],

@@ -480,6 +480,15 @@ policy = "confirm"
 
 [profiles.capture]
 triggers = ["single-click-hold"]
+# Choose this profile by saying a keyword anywhere in the recording ("Could
+# you make a note that the boiler is due a service"), on the gestures listed
+# in keyword_gestures only; with none listed (the default) the keywords switch
+# nothing. Whole words only, case and punctuation ignored ("note" never
+# matches "notebook" or "noted"); the longest keyword wins, then the profile
+# written first in this file. The keyword stays in what the model sees. Put
+# keywords whisper mishears in [stt] vocabulary. See "Keywords" in the README.
+# keywords = ["make a note", "jot down", "note that", "add to my inbox"]
+# keyword_gestures = ["double-click-hold"]
 # Run this profile on another provider, e.g. a local model (it then needs a
 # model here or in [llm.ollama]):
 # provider = "ollama"
@@ -541,7 +550,9 @@ you do not have, say so instead of improvising. Reply with what changed,
 e.g. "Moved 'Book dentist' to Done."
 """
 
-# For [[briefs]]: not selectable from the ring (no triggers), read tools only.
+# For [[briefs]]: not selectable from the ring (no triggers, no keywords),
+# read tools only. (A profile without triggers can still be chosen by voice
+# if it has keywords and keyword_gestures; a brief's profile should not.)
 # [profiles.brief]
 # triggers = []
 # tools = ["nextcloud/deck_get_*", "homeassistant/*GetLiveContext"]

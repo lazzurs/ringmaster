@@ -658,7 +658,10 @@ impl Worker {
     /// a transient failure: back off and retry, until the job's max age.
     async fn attempt(&self, job: &Job, to_speak: &mut Option<ToSpeak>) -> &'static str {
         let limit = Duration::from_secs(self.config.agent.attempt_timeout_secs);
-        let result = tokio::time::timeout(limit, self.process(job, to_speak))
+        // `process` may switch the job to another profile (a keyword);
+        // retries and failures then go by that one.
+        let mut job = job.clone();
+        let result = tokio::time::timeout(limit, self.process(&mut job, to_speak))
             .await
             .unwrap_or_else(|_| {
                 Err(JobError::Transient(format!(
@@ -668,10 +671,10 @@ impl Worker {
             });
         match result {
             Ok(label) => label,
-            Err(JobError::Transient(e)) => self.retry_later(job, e).await,
+            Err(JobError::Transient(e)) => self.retry_later(&job, e).await,
             Err(JobError::Permanent(e)) => {
                 tracing::warn!(error = %e, "job failed");
-                self.fail(job, &e).await;
+                self.fail(&job, &e).await;
                 "failed"
             }
         }
@@ -691,6 +694,23 @@ impl Worker {
             Some(b) => b.max_late_secs,
             None => max_age,
         }
+    }
+
+    /// The longest max age a job not yet routed by keyword may turn out to
+    /// have: its own profile's, or that of any profile whose keywords may
+    /// act on its gesture.
+    fn max_age_before_routing(&self, job: &Job) -> i64 {
+        let own = self.max_age(job);
+        if job.schedule.is_some() || job.brief.is_some() {
+            return own;
+        }
+        let agent = self.config.agent.job_max_age_secs;
+        self.config
+            .profiles
+            .values()
+            .filter(|p| !p.keywords.is_empty() && p.keyword_gestures.contains(&job.trigger))
+            .map(|p| p.job_max_age_secs.unwrap_or(agent) as i64)
+            .fold(own, i64::max)
     }
 
     fn resume_grace(&self) -> i64 {
@@ -718,7 +738,7 @@ impl Worker {
 
     async fn process(
         &self,
-        job: &Job,
+        job: &mut Job,
         to_speak: &mut Option<ToSpeak>,
     ) -> Result<&'static str, JobError> {
         // A reminder is delivered, not run: no model, no tools.
@@ -748,7 +768,12 @@ impl Worker {
             return Ok("done");
         }
         let age = now() - Self::origin(job);
-        let max_age = self.max_age(job);
+        // Before the transcript, a keyword may still switch the job to a
+        // profile that may run later; checked again once it is routed.
+        let max_age = match &job.agent_state {
+            None => self.max_age_before_routing(job),
+            Some(_) => self.max_age(job),
+        };
         match &job.agent_state {
             None if age > max_age => {
                 // Never transcribed, but the phone heard a code: the
@@ -796,6 +821,16 @@ impl Worker {
             .await;
             return Ok("empty");
         }
+
+        // A keyword may switch a new job to another profile; its max age
+        // then applies (`job_max_age_secs` of the profile that runs it).
+        self.route_by_keyword(job, &text).await?;
+        if job.agent_state.is_none() && age > self.max_age(job) {
+            return Err(JobError::Permanent(
+                "too old to run safely; not attempted".into(),
+            ));
+        }
+        let job: &Job = job;
 
         let req = Request {
             transcript: &text,
@@ -847,6 +882,64 @@ impl Worker {
             Err(AgentError::Transient(e)) => Err(JobError::Transient(e)),
             Err(AgentError::Permanent(e)) => Err(JobError::Permanent(e)),
         }
+    }
+
+    /// Choose the profile by a spoken keyword (`src/keywords.rs`): a job
+    /// with no conversation yet, recorded by the user (not a schedule or a
+    /// brief), switches to the profile a keyword in its transcript chooses,
+    /// if that profile's `keyword_gestures` list the job's gesture. Saved
+    /// with the job (`jobs.profile`, `jobs.profile_keyword`) so retries,
+    /// audits, the capture guarantee and the reply all go by it.
+    async fn route_by_keyword(&self, job: &mut Job, text: &str) -> Result<(), JobError> {
+        if job.agent_state.is_some() || job.schedule.is_some() || job.brief.is_some() {
+            return Ok(());
+        }
+        let Some(route) = self.config.keyword_route(&job.trigger, text) else {
+            return Ok(());
+        };
+        if route.profile == job.profile {
+            if job.keyword.is_none() {
+                tracing::info!(
+                    profile = route.profile,
+                    keyword = route.keyword,
+                    gesture = %job.trigger,
+                    "keyword kept the gesture's profile"
+                );
+            }
+            return Ok(());
+        }
+        let from = job.profile.clone();
+        let switched = self
+            .db
+            .route_by_keyword(job.id, route.profile.to_string(), route.keyword.to_string())
+            .await
+            .map_err(|e| JobError::Transient(e.to_string()))?;
+        if !switched {
+            return Ok(());
+        }
+        tracing::info!(
+            from = %from,
+            profile = route.profile,
+            keyword = route.keyword,
+            gesture = %job.trigger,
+            "keyword chose the profile"
+        );
+        metrics::counter!("ringmaster_keyword_routes_total", "profile" => route.profile.to_string())
+            .increment(1);
+        job.profile = route.profile.to_string();
+        job.keyword = Some(route.keyword.to_string());
+        self.audit(
+            job,
+            "profile_keyword",
+            json!({
+                "from": from,
+                "profile": route.profile,
+                "keyword": route.keyword,
+                "gesture": job.trigger,
+            }),
+        )
+        .await;
+        Ok(())
     }
 
     /// A scheduled request that started late (queued more than
@@ -1121,18 +1214,21 @@ impl Worker {
             .finish_job(job.id, JobStatus::Failed, None, Some(error.to_string()))
             .await;
         self.audit(job, "job_failed", json!({"error": error})).await;
+        // `job` may be the row as claimed; the transcript, the profile (a
+        // keyword, a follow-up) and, for the capture guarantee, what was
+        // saved may have changed since, in this attempt.
+        let saved = self.db.get_job(job.id).await.ok().flatten();
+        let profile = saved.as_ref().map_or(&job.profile, |j| &j.profile);
+        let keyword = saved
+            .as_ref()
+            .and_then(|j| j.keyword.as_deref())
+            .or(job.keyword.as_deref());
         let guaranteed = self
             .config
             .profiles
-            .get(&job.profile)
+            .get(profile)
             .is_some_and(|p| p.require.is_some());
-        // `job` is the row as claimed; the transcript (and, for the capture
-        // guarantee, what was saved) may have changed since, in this
-        // attempt.
-        let saved = match &job.transcript {
-            Some(_) if !guaranteed => None,
-            _ => self.db.get_job(job.id).await.ok().flatten(),
-        };
+        let routed = keyword_note(profile, keyword);
         let said = job
             .transcript
             .as_deref()
@@ -1152,7 +1248,7 @@ impl Worker {
             self.notify(Notification {
                 title: "Ringmaster: not saved".into(),
                 body: format!(
-                    "Not saved: {}.{said}",
+                    "Not saved: {}.{said}{routed}",
                     crate::agent::truncate(error.trim().trim_end_matches('.'), 400)
                 ),
                 kind: Kind::Error,
@@ -1165,7 +1261,7 @@ impl Worker {
             .unwrap_or_default();
         self.notify(Notification {
             title: "Ringmaster: failed".into(),
-            body: format!("That request{heard} failed: {}", short(error)),
+            body: format!("That request{heard} failed: {}{routed}", short(error)),
             kind: Kind::Error,
         })
         .await;
@@ -1194,7 +1290,10 @@ impl Worker {
         };
         self.notify(Notification {
             title,
-            body: text.to_string(),
+            body: format!(
+                "{text}{}",
+                keyword_note(&job.profile, job.keyword.as_deref())
+            ),
             kind,
         })
         .await;
@@ -1251,6 +1350,15 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
         .map(|s| (*s).to_string())
         .or_else(|| panic.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "panic".into())
+}
+
+/// Ringmaster's note at the end of a notification when a keyword chose
+/// the profile, so a wrong route is obvious.
+fn keyword_note(profile: &str, keyword: Option<&str>) -> String {
+    match keyword {
+        Some(k) => format!("\n\n(Ran as {profile}: you said \"{k}\".)"),
+        None => String::new(),
+    }
 }
 
 fn short(s: &str) -> String {

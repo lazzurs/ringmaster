@@ -434,7 +434,7 @@ The fixtures are in `eval/cases/`:
 |---|---|
 | `tools.json` | The tools, as an MCP server would list them: `server`, `name`, `description`, `input_schema`. |
 | `distractors.json` | The padding tools for `--distractors`, used in file order. |
-| `profiles.toml` | `[profiles.<name>]` exactly as in the Ringmaster config (`triggers`, `tools`, `system_prompt`, and for capture `require`, which decides which create results count as a card). |
+| `profiles.toml` | `[profiles.<name>]` exactly as in the Ringmaster config (`triggers`, `tools`, `system_prompt`, `keywords` and `keyword_gestures`, and for capture `require`, which decides which create results count as a card). |
 | `results.toml` | Default scripted results: `[[result]]` with a matcher and `text` (`error = true` for a failed call). `{{/title}}` inserts an argument. |
 | `agent.toml` | `lookups`, the suite-wide `forbid`, `[groups]`, and `[[case]]`s. |
 | `capture.toml` | The create and inbox matchers, success claims, and `[[case]]`s. |
@@ -465,6 +465,25 @@ expect = [
 forbid = [{ match = "homeassistant/HassTurnOn", when = { "/name" = "*garage door*" } }]
 # forbid_groups = ["writes"]   # for questions that must not change anything
 # allow_no_call = true         # for junk and cancelled requests
+```
+
+Agent cases are routed like production recordings: a profile keyword in the
+transcript that may act on the case's gesture (`keywords`,
+`keyword_gestures` in `profiles.toml`, see [Keywords](../README.md#keywords))
+runs the case as that profile, with its prompt and tools. A case that a
+keyword switches must say which profile it runs as, and the eval refuses
+fixtures where routing disagrees, so adding a keyword never silently changes
+other cases; capture cases must not be switched at all. The shipped
+`keyword` cases put capture keywords on the command gesture:
+
+```toml
+[[case]]
+id = "keyword-note-boiler"
+category = "keyword"
+gesture = "double-click-hold"
+transcript = "Please make a note that the boiler needs a service"
+profile = "capture"                      # checked when the fixtures load
+expect = [{ match = "nextcloud/deck_create_card", when = { "/board_id" = "1", "/stack_id" = "11" } }]
 ```
 
 A capture case (`expect = "card"` or `"none"`), with a result of its own in
@@ -511,8 +530,9 @@ lookup), or pick a pair that the document alone can tell apart.
 
 New entities need a line in the `GetLiveContext` result in `results.toml` so
 the model can find them. The eval checks every fixture before the first
-request: unique ids, known gestures, every matcher's tool glob matching a tool
-in `tools.json`, judge tools that exist, and schemas the APIs accept.
+request: unique ids, known gestures, the profile each case runs as (keyword
+routing), every matcher's tool glob matching a tool in `tools.json`, judge
+tools that exist, and schemas the APIs accept.
 
 **Keep cases synthetic.** Invent devices, boards, people and places. Do not
 copy real transcripts, entity ids, board or card names, addresses, IP

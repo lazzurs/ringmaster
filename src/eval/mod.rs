@@ -111,6 +111,8 @@ impl ModelSpec {
                 )
             })?;
         let profile = ProfileConfig {
+            keywords: Vec::new(),
+            keyword_gestures: Vec::new(),
             triggers: Vec::new(),
             system_prompt: String::new(),
             tools: Vec::new(),

@@ -328,6 +328,17 @@ async fn run(cli: Cli) -> ExitCode {
                             r.fallback.as_ref().map_or("none", |f| f.tool.as_str())
                         );
                     }
+                    if !p.keywords.is_empty() {
+                        let gestures = if p.keyword_gestures.is_empty() {
+                            "no other gesture (keyword_gestures is empty)".to_string()
+                        } else {
+                            p.keyword_gestures.join(", ")
+                        };
+                        println!(
+                            "    keywords {:?} switch recordings to it on: {gestures}",
+                            p.keywords
+                        );
+                    }
                 }
                 if c.uses_classifier() || c.uses_judge() {
                     let a = &c.approval;

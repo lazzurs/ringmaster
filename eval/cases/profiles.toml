@@ -19,6 +19,11 @@ Done." or "Kitchen lights on."
 
 [profiles.capture]
 triggers = ["single-click-hold"]
+# Said anywhere in a recording made with the command gesture, these run it
+# as a capture (as `keywords` in production). The command profile has no
+# keywords, so a capture recording is never switched to command.
+keywords = ["make a note", "jot down", "note that", "add to my inbox"]
+keyword_gestures = ["double-click-hold"]
 tools = [
   "nextcloud/deck_list_boards",
   "nextcloud/deck_list_stacks",

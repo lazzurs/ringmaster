@@ -326,14 +326,30 @@ async fn agent_suite_scores_calls_through_the_openai_adapter() {
     );
 
     // Distractors: five more tools, the same five every time.
+    // Keyword cases a capture keyword switched run as the capture profile:
+    // its three tools (no distractor passes its allow-list).
+    let as_capture =
+        |r: &Row| r.category == "keyword" && r.case != "keyword-notebook-is-not-a-note";
     let padded: Vec<&Row> = run.rows.iter().filter(|r| r.distractors == 5).collect();
     assert!(!padded.is_empty());
-    assert!(padded.iter().all(|r| r.tools_offered == 24));
+    assert!(padded.iter().any(|r| as_capture(r)));
+    assert!(
+        padded
+            .iter()
+            .all(|r| r.tools_offered == if as_capture(r) { 3 } else { 24 })
+    );
     assert!(run.report.contains("## Tool-list size"));
 
     // Timings and cold/warm: the first request with this prefix is cold.
     assert!(only_n0[0].cold);
-    assert!(only_n0[1..].iter().all(|r| !r.cold));
+    assert!(
+        only_n0[1..]
+            .iter()
+            .filter(|r| !as_capture(r))
+            .all(|r| !r.cold)
+    );
+    // The capture profile's prompt and tools are another prefix.
+    assert!(only_n0.iter().find(|r| as_capture(r)).unwrap().cold);
     assert_eq!(only_n0[0].usage.prompt_tokens, Some(1200));
     let kitchen = outcome(&only_n0, "agent", "lights-kitchen-on");
     assert_eq!(kitchen.usage.cached_tokens, Some(1024));
@@ -750,6 +766,65 @@ fn shipped_fixtures_parse_and_name_only_known_tools() {
         format!("{err:#}").contains("web/search_everything"),
         "{err:#}"
     );
+}
+
+#[test]
+fn keyword_cases_run_as_the_profile_their_keyword_chooses() {
+    let fx = Fixtures::load(&cases_dir()).unwrap();
+    let keyword: Vec<_> = fx
+        .agent
+        .cases
+        .iter()
+        .filter(|c| c.category == "keyword")
+        .collect();
+    assert!(keyword.len() >= 4, "{}", keyword.len());
+    let gesture = "double-click-hold";
+    assert_eq!(
+        fx.profile_of(
+            gesture,
+            "Please make a note that the boiler needs a service"
+        ),
+        Some("capture")
+    );
+    // "note" inside "notebook" is no keyword.
+    assert_eq!(fx.profile_of(gesture, "open my notebook"), Some("command"));
+    // A capture recording is never switched to command by a keyword.
+    assert_eq!(
+        fx.profile_of("single-click-hold", "make a note to turn on the lights"),
+        Some("capture")
+    );
+    for c in keyword {
+        assert_eq!(
+            fx.profile_of(&c.gesture, &c.transcript),
+            c.profile.as_deref(),
+            "{}",
+            c.id
+        );
+    }
+
+    // A case that a keyword switches must say so, and say it right.
+    let dir = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(cases_dir()).unwrap() {
+        let p = entry.unwrap().path();
+        std::fs::copy(&p, dir.path().join(p.file_name().unwrap())).unwrap();
+    }
+    let agent = std::fs::read_to_string(dir.path().join("agent.toml")).unwrap();
+    for (from, to, why) in [
+        (
+            "profile = \"capture\"\nexpect",
+            "expect",
+            "say so with `profile`",
+        ),
+        (
+            "profile = \"capture\"\nexpect",
+            "profile = \"command\"\nexpect",
+            "not \"command\"",
+        ),
+    ] {
+        std::fs::write(dir.path().join("agent.toml"), agent.replacen(from, to, 1)).unwrap();
+        let err = format!("{:#}", Fixtures::load(dir.path()).unwrap_err());
+        assert!(err.contains(why), "{err}");
+    }
 }
 
 #[test]

@@ -21,7 +21,7 @@ use serde_json::Value;
 use crate::agent::AgentState;
 use crate::schedule::Kind as ScheduleKind;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const MIGRATION_1: &str = r#"
 CREATE TABLE deliveries (
@@ -170,6 +170,16 @@ PRAGMA user_version = 5;
 COMMIT;
 "#;
 
+/// Keyword routing (`keywords` in `[profiles.<name>]`, `src/keywords.rs`):
+/// the keyword that switched a job to its `profile`, if one did. One
+/// transaction, the version bump included.
+const MIGRATION_6: &str = r#"
+BEGIN;
+ALTER TABLE jobs ADD COLUMN profile_keyword TEXT;
+PRAGMA user_version = 6;
+COMMIT;
+"#;
+
 /// A lockout of `code` actions after too many wrong codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lockout {
@@ -272,6 +282,9 @@ pub struct Job {
     pub schedule: Option<ScheduledRun>,
     /// Set for a brief's job (`[[briefs]]`).
     pub brief: Option<BriefJob>,
+    /// The keyword that switched the job from its gesture's profile to
+    /// `profile` (`src/keywords.rs`).
+    pub keyword: Option<String>,
 }
 
 /// The brief run a job was made for.
@@ -731,6 +744,9 @@ impl Db {
         if version < 5 {
             conn.execute_batch(MIGRATION_5)?;
         }
+        if version < 6 {
+            conn.execute_batch(MIGRATION_6)?;
+        }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self {
             conn: Arc::new(tokio::sync::Mutex::new(conn)),
@@ -986,6 +1002,26 @@ impl Db {
                 LoadError::Unreadable(why) => anyhow::anyhow!(why),
                 LoadError::Db(e) => e,
             })
+        })
+        .await
+    }
+
+    /// A keyword switched the job to `profile` (`src/keywords.rs`). Only
+    /// before the job has a conversation: a started job keeps its profile.
+    /// Returns whether the job was changed.
+    pub async fn route_by_keyword(
+        &self,
+        id: i64,
+        profile: String,
+        keyword: String,
+    ) -> Result<bool> {
+        self.call(move |c| {
+            let n = c.execute(
+                "UPDATE jobs SET profile = ?2, profile_keyword = ?3, updated_at = ?4 \
+                 WHERE id = ?1 AND agent_state IS NULL",
+                params![id, profile, keyword, now()],
+            )?;
+            Ok(n > 0)
         })
         .await
     }
@@ -1769,7 +1805,7 @@ fn load_job(c: &Connection, id: i64) -> Result<Option<Job>, LoadError> {
              j.transcript_source, j.agent_state, j.retry_notified, d.trigger, d.recorded_at_ms, \
              d.audio_path, d.phone_transcription, d.phone_code, j.code_auth, j.follows, \
              j.schedule_id, s.kind, s.text, s.due_at, s.created_at, \
-             j.brief_run_id, b.name, b.due_at, b.manual \
+             j.brief_run_id, b.name, b.due_at, b.manual, j.profile_keyword \
              FROM jobs j JOIN deliveries d ON d.delivery_id = j.delivery_id \
              LEFT JOIN schedules s ON s.id = j.schedule_id \
              LEFT JOIN brief_runs b ON b.id = j.brief_run_id WHERE j.id = ?1",
@@ -1802,6 +1838,7 @@ fn load_job(c: &Connection, id: i64) -> Result<Option<Job>, LoadError> {
                         follows: r.get(16)?,
                         schedule: None,
                         brief: None,
+                        keyword: r.get(26)?,
                     },
                     r.get::<_, Option<String>>(8)?,
                     (
@@ -2624,11 +2661,49 @@ mod tests {
         let job = ready(db.claim_next_job(1000, &[]).await.unwrap());
         assert_eq!(job.phone_transcription.as_deref(), Some("hi"));
         assert!(job.phone_code.is_none() && job.code_auth.is_none());
+        assert_eq!(
+            (job.profile.as_str(), job.keyword.as_deref()),
+            ("command", None)
+        );
         assert_eq!(db.active_lockout(1000).await.unwrap(), None);
         drop(db);
         // Opening again does not run the migration twice.
         Db::open(&path).unwrap();
     }
+    #[tokio::test]
+    async fn a_keyword_switches_the_profile_only_before_the_conversation_starts() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_delivery(delivery("d1", Some("command")), true)
+            .await
+            .unwrap();
+        assert!(
+            db.route_by_keyword(1, "capture".into(), "make a note".into())
+                .await
+                .unwrap()
+        );
+        let job = db.get_job(1).await.unwrap().unwrap();
+        assert_eq!(
+            (job.profile.as_str(), job.keyword.as_deref()),
+            ("capture", Some("make a note"))
+        );
+        // The delivery keeps the gesture's profile.
+        let gesture: String = db
+            .call(|c| Ok(c.query_row("SELECT profile FROM deliveries", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert_eq!(gesture, "command");
+        // A started job keeps its profile.
+        db.save_agent_state(1, &AgentState::default())
+            .await
+            .unwrap();
+        assert!(
+            !db.route_by_keyword(1, "command".into(), "turn on".into())
+                .await
+                .unwrap()
+        );
+        assert_eq!(db.get_job(1).await.unwrap().unwrap().profile, "capture");
+    }
+
     /// A finished job of `profile` recorded and received at `at`, that
     /// replied at `at + 10`, its window open until `until`.
     async fn replied(db: &Db, id: &str, profile: &str, at: i64, until: Option<i64>) -> i64 {

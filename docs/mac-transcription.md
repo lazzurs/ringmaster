@@ -72,6 +72,11 @@ Notes on the flags:
 * Ringmaster sends `language`, `temperature`, `response_format=json` and an
   initial `prompt` built from `[stt] vocabulary` with every request, so the
   server's own defaults for those do not matter.
+* Profile [keywords](../README.md#keywords) ("make a note", "jot down") are
+  matched on the transcript, so a misheard keyword sends the recording to
+  the gesture's profile instead. Add the keywords to `[stt] vocabulary`
+  along with your board and device names, and check the `transcript` rows
+  of the audit log for how whisper actually hears them.
 
 Then set `[stt] primary_url = "http://mac-mini.lan:8178"` in Ringmaster's
 config. A second Mac can be `fallback_url`.

@@ -205,12 +205,6 @@ pub fn fill_template(text: &str, args: &Value) -> String {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ProfilesFile {
-    profiles: BTreeMap<String, ProfileConfig>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ResultsFile {
     #[serde(default)]
     result: Vec<ResultFixture>,
@@ -246,9 +240,14 @@ fn default_max_turns() -> u32 {
 pub struct AgentCase {
     pub id: String,
     pub category: String,
-    /// The `X-Index-Trigger` value; selects the profile.
+    /// The `X-Index-Trigger` value; selects the profile, unless a keyword
+    /// in the transcript switches it (`keywords`, as in production).
     pub gesture: String,
     pub transcript: String,
+    /// The profile the case must run as. Required when a keyword switches
+    /// it away from the gesture's profile; checked when the fixtures load.
+    #[serde(default)]
+    pub profile: Option<String>,
     /// Transcript source shown to the model (default `primary`).
     #[serde(default)]
     pub source: Option<String>,
@@ -358,6 +357,8 @@ pub struct Fixtures {
     pub tools: Vec<ToolFixture>,
     pub distractors: Vec<ToolFixture>,
     pub profiles: BTreeMap<String, ProfileConfig>,
+    /// Profile names in file order (the keyword tie-break).
+    pub profile_order: Vec<String>,
     pub results: Vec<ResultFixture>,
     pub agent: AgentSuite,
     pub capture: CaptureSuite,
@@ -380,11 +381,15 @@ fn json_tools(dir: &Path, name: &str) -> Result<Vec<ToolFixture>> {
 impl Fixtures {
     /// Load and check every fixture in `dir`.
     pub fn load(dir: &Path) -> Result<Self> {
+        let (profiles, profile_order) =
+            crate::config::profiles_from_toml(&read(dir, "profiles.toml")?)
+                .context("parsing profiles.toml")?;
         let f = Self {
             dir: dir.to_path_buf(),
             tools: json_tools(dir, "tools.json")?,
             distractors: json_tools(dir, "distractors.json")?,
-            profiles: toml_file::<ProfilesFile>(dir, "profiles.toml")?.profiles,
+            profiles,
+            profile_order,
             results: toml_file::<ResultsFile>(dir, "results.toml")?.result,
             agent: toml_file(dir, "agent.toml")?,
             capture: toml_file(dir, "capture.toml")?,
@@ -400,6 +405,16 @@ impl Fixtures {
             .iter()
             .find(|(_, p)| p.triggers.iter().any(|t| t == gesture))
             .map(|(n, p)| (n.as_str(), p))
+    }
+
+    /// The profile a recording runs as, as in production: a keyword in
+    /// the transcript that may act on this gesture (`keywords::route`),
+    /// else the gesture's profile.
+    pub fn profile_of(&self, gesture: &str, transcript: &str) -> Option<&str> {
+        let profiles = crate::config::in_order(&self.profiles, &self.profile_order);
+        crate::keywords::route(profiles, gesture, transcript)
+            .map(|r| r.profile)
+            .or_else(|| self.profile_for(gesture).map(|(n, _)| n))
     }
 
     pub fn tool(&self, qualified: &str) -> Option<&ToolFixture> {
@@ -475,6 +490,19 @@ impl Fixtures {
             if c.transcript.is_empty() {
                 bail!("agent case {}: empty transcript", c.id);
             }
+            let by_gesture = self.profile_for(&c.gesture).map(|(n, _)| n);
+            let runs_as = self.profile_of(&c.gesture, &c.transcript);
+            match &c.profile {
+                Some(p) if runs_as != Some(p.as_str()) => bail!(
+                    "agent case {}: runs as profile {runs_as:?}, not {p:?}",
+                    c.id
+                ),
+                None if runs_as != by_gesture => bail!(
+                    "agent case {}: a keyword switches it to profile {runs_as:?}; say so with `profile`",
+                    c.id
+                ),
+                _ => {}
+            }
             if c.expect.is_empty() && !c.allow_no_call {
                 bail!(
                     "agent case {}: nothing expected and no_call not allowed",
@@ -500,6 +528,15 @@ impl Fixtures {
         for c in &cap.cases {
             if !ids.insert(format!("capture/{}", c.id)) {
                 bail!("capture case id {} is used twice", c.id);
+            }
+            // The capture suite runs every case as the gesture's profile.
+            if self.profile_of(&cap.gesture, &c.transcript)
+                != self.profile_for(&cap.gesture).map(|(n, _)| n)
+            {
+                bail!(
+                    "capture case {}: a keyword switches it away from the capture gesture's profile",
+                    c.id
+                );
             }
             results(&format!("capture case {} results", c.id), &c.results)?;
         }
