@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.14](https://github.com/lazzurs/ringmaster/compare/v0.1.13...v0.1.14) (2026-11-29)
+
+
+### Features
+
+* spoken replies through Home Assistant TTS ([#42](https://github.com/lazzurs/ringmaster/issues/42)) ([4628628](https://github.com/lazzurs/ringmaster/commit/4628628e218fbab2b871d466cfc1f06bfb7345c9)), closes [#35](https://github.com/lazzurs/ringmaster/issues/35)
+
 ## [0.1.13](https://github.com/lazzurs/ringmaster/compare/v0.1.12...v0.1.13) (2026-11-29)
 
 
