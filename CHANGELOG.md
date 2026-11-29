@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.18](https://github.com/lazzurs/ringmaster/compare/v0.1.17...v0.1.18) (2026-11-29)
+
+
+### Bug Fixes
+
+* replace personal details with generic placeholders ([#51](https://github.com/lazzurs/ringmaster/issues/51)) ([23822a7](https://github.com/lazzurs/ringmaster/commit/23822a7ff3dd0cfcc6f8e5c083231f7ec091051c))
+
 ## [0.1.17](https://github.com/lazzurs/ringmaster/compare/v0.1.16...v0.1.17) (2026-11-29)
 
 
