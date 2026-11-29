@@ -19,8 +19,9 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 
 use crate::agent::AgentState;
+use crate::schedule::Kind as ScheduleKind;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const MIGRATION_1: &str = r#"
 CREATE TABLE deliveries (
@@ -116,6 +117,31 @@ CREATE INDEX jobs_replied ON jobs(replied_at_ms);
 CREATE INDEX jobs_conversation ON jobs(conversation);
 CREATE INDEX jobs_follows ON jobs(follows);
 PRAGMA user_version = 3;
+COMMIT;
+"#;
+
+/// Schedules (`[schedule]`, `src/schedule.rs`): reminders and requests
+/// for later, and which job each one became when it was due. One
+/// transaction, the version bump included.
+const MIGRATION_4: &str = r#"
+BEGIN;
+CREATE TABLE schedules (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT NOT NULL,
+    text        TEXT NOT NULL,
+    due_at      INTEGER NOT NULL,
+    created_at  INTEGER NOT NULL,
+    profile     TEXT NOT NULL,
+    source_job  INTEGER,
+    source_call TEXT,
+    status      TEXT NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    job_id      INTEGER
+);
+CREATE INDEX schedules_due ON schedules(status, due_at);
+CREATE UNIQUE INDEX schedules_source ON schedules(source_job, source_call);
+ALTER TABLE jobs ADD COLUMN schedule_id INTEGER;
+PRAGMA user_version = 4;
 COMMIT;
 "#;
 
@@ -217,6 +243,72 @@ pub struct Job {
     pub code_auth: Option<crate::authcode::CodeAuth>,
     /// The job whose conversation this one continues (a follow-up).
     pub follows: Option<i64>,
+    /// Set for a job made from a schedule when it was due.
+    pub schedule: Option<ScheduledRun>,
+}
+
+/// The schedule a job was made from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduledRun {
+    pub id: i64,
+    pub kind: ScheduleKind,
+    pub text: String,
+    /// Unix seconds.
+    pub due_at: i64,
+    pub created_at: i64,
+}
+
+/// A schedule (`[schedule]`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Schedule {
+    pub id: i64,
+    pub kind: ScheduleKind,
+    pub text: String,
+    /// Unix seconds.
+    pub due_at: i64,
+    pub created_at: i64,
+    /// The profile its job runs as (the scheduling job's).
+    pub profile: String,
+    /// The job that scheduled it.
+    pub source_job: Option<i64>,
+    /// `pending`, `fired`, `cancelled` or `dropped`.
+    pub status: String,
+    /// The job it became.
+    pub job_id: Option<i64>,
+}
+
+/// A schedule to store.
+#[derive(Debug, Clone)]
+pub struct NewSchedule {
+    pub kind: ScheduleKind,
+    pub text: String,
+    pub due_at: i64,
+    pub now: i64,
+    pub profile: String,
+    pub source_job: i64,
+    /// The tool call that made it: a call run again (tool calls are
+    /// at-least-once) finds its schedule instead of adding another.
+    pub source_call: String,
+    pub max_pending: u32,
+}
+
+/// What [`Db::create_schedule`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScheduleCreated {
+    Created(Schedule),
+    /// The same call made it before.
+    Existing(Schedule),
+    /// `max_pending` schedules are already waiting.
+    Full,
+}
+
+/// What [`Db::cancel_schedule`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScheduleCancelled {
+    Cancelled(Schedule),
+    /// It is no longer pending (fired, cancelled or dropped).
+    NotPending(Schedule),
+    Unknown,
 }
 
 impl Job {
@@ -554,6 +646,9 @@ impl Db {
         }
         if version < 3 {
             conn.execute_batch(MIGRATION_3)?;
+        }
+        if version < 4 {
+            conn.execute_batch(MIGRATION_4)?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self {
@@ -948,13 +1043,166 @@ impl Db {
         .await
     }
 
-    pub async fn next_due(&self) -> Result<Option<i64>> {
-        self.call(|c| {
-            Ok(c.query_row(
-                "SELECT MIN(next_attempt_at) FROM jobs WHERE status = 'queued'",
+    /// When the next queued job is due, or (with `schedules`) the next
+    /// pending schedule, whichever is first.
+    pub async fn next_due(&self, schedules: bool) -> Result<Option<i64>> {
+        self.call(move |c| {
+            let sql = if schedules {
+                "SELECT MIN(t) FROM (SELECT MIN(next_attempt_at) AS t FROM jobs WHERE status = 'queued' \
+                 UNION ALL SELECT MIN(due_at) FROM schedules WHERE status = 'pending')"
+            } else {
+                "SELECT MIN(next_attempt_at) FROM jobs WHERE status = 'queued'"
+            };
+            Ok(c.query_row(sql, [], |r| r.get(0))?)
+        })
+        .await
+    }
+
+    // ---- schedules ----
+
+    /// Store a schedule, unless the same tool call stored one already or
+    /// `max_pending` are waiting (one immediate transaction).
+    pub async fn create_schedule(&self, n: NewSchedule) -> Result<ScheduleCreated> {
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM schedules WHERE source_job = ?1 AND source_call = ?2",
+                    params![n.source_job, n.source_call],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = existing {
+                let s = load_schedule(&tx, id)?.context("schedule vanished")?;
+                return Ok(ScheduleCreated::Existing(s));
+            }
+            let pending: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM schedules WHERE status = 'pending'",
                 [],
                 |r| r.get(0),
-            )?)
+            )?;
+            if pending >= i64::from(n.max_pending) {
+                return Ok(ScheduleCreated::Full);
+            }
+            tx.execute(
+                "INSERT INTO schedules (kind, text, due_at, created_at, profile, source_job, \
+                 source_call, status, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?4)",
+                params![
+                    n.kind.as_str(),
+                    n.text,
+                    n.due_at,
+                    n.now,
+                    n.profile,
+                    n.source_job,
+                    n.source_call
+                ],
+            )?;
+            let s = load_schedule(&tx, tx.last_insert_rowid())?.context("schedule vanished")?;
+            tx.commit()?;
+            Ok(ScheduleCreated::Created(s))
+        })
+        .await
+    }
+
+    pub async fn get_schedule(&self, id: i64) -> Result<Option<Schedule>> {
+        self.call(move |c| load_schedule(c, id)).await
+    }
+
+    /// Pending schedules, soonest first.
+    pub async fn pending_schedules(&self, limit: u32) -> Result<Vec<Schedule>> {
+        self.call(move |c| schedules_where(c, "status = 'pending'", i64::MIN, limit))
+            .await
+    }
+
+    /// Pending schedules due at `now`, soonest first.
+    pub async fn due_schedules(&self, now: i64, limit: u32) -> Result<Vec<Schedule>> {
+        self.call(move |c| schedules_where(c, "status = 'pending' AND due_at <= ?1", now, limit))
+            .await
+    }
+
+    /// Cancel a pending schedule.
+    pub async fn cancel_schedule(&self, id: i64, now: i64) -> Result<ScheduleCancelled> {
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let n = tx.execute(
+                "UPDATE schedules SET status = 'cancelled', updated_at = ?2 \
+                 WHERE id = ?1 AND status = 'pending'",
+                params![id, now],
+            )?;
+            let s = load_schedule(&tx, id)?;
+            tx.commit()?;
+            Ok(match (n, s) {
+                (_, None) => ScheduleCancelled::Unknown,
+                (0, Some(s)) => ScheduleCancelled::NotPending(s),
+                (_, Some(s)) => ScheduleCancelled::Cancelled(s),
+            })
+        })
+        .await
+    }
+
+    /// Turn a due schedule into a job of the queue, due now: a delivery
+    /// (`ringmaster-schedule-<id>`, gesture `schedule`, "recorded" at the due
+    /// time) and a job holding the text as its transcript, in one
+    /// transaction with marking the schedule `fired`. `None` when it is no
+    /// longer pending (cancelled meanwhile).
+    pub async fn fire_schedule(&self, id: i64, now: i64) -> Result<Option<i64>> {
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(s) = load_schedule(&tx, id)? else {
+                return Ok(None);
+            };
+            if s.status != "pending" {
+                return Ok(None);
+            }
+            let delivery = format!("ringmaster-schedule-{id}");
+            tx.execute(
+                "INSERT INTO deliveries (delivery_id, received_at, trigger, is_test, recorded_at_ms, \
+                 client, profile, outcome) VALUES (?1, ?2, ?3, 0, ?4, 'ringmaster', ?5, 'queued')",
+                params![
+                    delivery,
+                    now,
+                    crate::schedule::SOURCE,
+                    s.due_at.saturating_mul(1000),
+                    s.profile
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO jobs (delivery_id, profile, status, next_attempt_at, created_at, updated_at, \
+                 transcript, transcript_source, schedule_id) \
+                 VALUES (?1, ?2, 'queued', ?3, ?3, ?3, ?4, ?5, ?6)",
+                params![
+                    delivery,
+                    s.profile,
+                    now,
+                    s.text,
+                    crate::schedule::SOURCE,
+                    id
+                ],
+            )?;
+            let job = tx.last_insert_rowid();
+            tx.execute(
+                "UPDATE schedules SET status = 'fired', job_id = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id, job, now],
+            )?;
+            tx.commit()?;
+            Ok(Some(job))
+        })
+        .await
+    }
+
+    /// Give up on a pending schedule that was missed by too much. `None`
+    /// when it is no longer pending.
+    pub async fn drop_schedule(&self, id: i64, now: i64) -> Result<Option<Schedule>> {
+        self.call(move |c| {
+            let n = c.execute(
+                "UPDATE schedules SET status = 'dropped', updated_at = ?2 \
+                 WHERE id = ?1 AND status = 'pending'",
+                params![id, now],
+            )?;
+            if n == 0 {
+                return Ok(None);
+            }
+            load_schedule(c, id)
         })
         .await
     }
@@ -1309,8 +1557,10 @@ fn load_job(c: &Connection, id: i64) -> Result<Option<Job>, LoadError> {
         .query_row(
             "SELECT j.id, j.delivery_id, j.profile, j.status, j.attempts, j.created_at, j.transcript, \
              j.transcript_source, j.agent_state, j.retry_notified, d.trigger, d.recorded_at_ms, \
-             d.audio_path, d.phone_transcription, d.phone_code, j.code_auth, j.follows \
-             FROM jobs j JOIN deliveries d ON d.delivery_id = j.delivery_id WHERE j.id = ?1",
+             d.audio_path, d.phone_transcription, d.phone_code, j.code_auth, j.follows, \
+             j.schedule_id, s.kind, s.text, s.due_at, s.created_at \
+             FROM jobs j JOIN deliveries d ON d.delivery_id = j.delivery_id \
+             LEFT JOIN schedules s ON s.id = j.schedule_id WHERE j.id = ?1",
             [id],
             |r| {
                 Ok((
@@ -1338,15 +1588,43 @@ fn load_job(c: &Connection, id: i64) -> Result<Option<Job>, LoadError> {
                             .get::<_, Option<String>>(15)?
                             .and_then(|s| serde_json::from_str(&s).ok()),
                         follows: r.get(16)?,
+                        schedule: None,
                     },
                     r.get::<_, Option<String>>(8)?,
+                    (
+                        r.get::<_, Option<i64>>(17)?,
+                        r.get::<_, Option<String>>(18)?,
+                        r.get::<_, Option<String>>(19)?,
+                        r.get::<_, Option<i64>>(20)?,
+                        r.get::<_, Option<i64>>(21)?,
+                    ),
                 ))
             },
         )
         .optional()?;
-    let Some((mut job, state)) = row else {
+    let Some((mut job, state, schedule)) = row else {
         return Ok(None);
     };
+    match schedule {
+        (None, ..) => {}
+        (Some(id), Some(kind), Some(text), Some(due_at), Some(created_at)) => {
+            let kind = ScheduleKind::parse(&kind).ok_or_else(|| {
+                LoadError::Unreadable(format!("schedule {id} has an unknown kind {kind:?}"))
+            })?;
+            job.schedule = Some(ScheduledRun {
+                id,
+                kind,
+                text,
+                due_at,
+                created_at,
+            });
+        }
+        (Some(id), ..) => {
+            return Err(LoadError::Unreadable(format!(
+                "the job's schedule {id} is missing"
+            )));
+        }
+    }
     if let Some(s) = state {
         job.agent_state = Some(
             serde_json::from_str(&s)
@@ -1354,6 +1632,53 @@ fn load_job(c: &Connection, id: i64) -> Result<Option<Job>, LoadError> {
         );
     }
     Ok(Some(job))
+}
+
+fn load_schedule(c: &Connection, id: i64) -> Result<Option<Schedule>> {
+    let mut rows = schedules_where(c, "id = ?1", id, 1)?;
+    Ok(rows.pop())
+}
+
+/// Schedules matching `filter` (which may use `?1` = `arg`), by due time.
+fn schedules_where(c: &Connection, filter: &str, arg: i64, limit: u32) -> Result<Vec<Schedule>> {
+    let sql = format!(
+        "SELECT id, kind, text, due_at, created_at, profile, source_job, status, job_id \
+         FROM schedules WHERE {filter} AND ?1 = ?1 ORDER BY due_at, id LIMIT ?2"
+    );
+    let mut st = c.prepare(&sql)?;
+    let rows = st
+        .query_map(params![arg, limit], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(
+            |(id, kind, text, due_at, created_at, profile, source_job, status, job_id)| {
+                Ok(Schedule {
+                    id,
+                    kind: ScheduleKind::parse(&kind)
+                        .with_context(|| format!("schedule {id} has an unknown kind {kind:?}"))?,
+                    text,
+                    due_at,
+                    created_at,
+                    profile,
+                    source_job,
+                    status,
+                    job_id,
+                })
+            },
+        )
+        .collect()
 }
 
 /// Whether a finished job's conversation can take another user turn.
@@ -1704,7 +2029,7 @@ mod tests {
             .await
             .unwrap();
         assert!(db.claim_next_job(1499, &[]).await.unwrap().is_none());
-        assert_eq!(db.next_due().await.unwrap(), Some(1500));
+        assert_eq!(db.next_due(false).await.unwrap(), Some(1500));
         assert!(db.claim_next_job(1500, &[]).await.unwrap().is_some());
     }
 
@@ -2228,5 +2553,186 @@ mod tests {
             link(&db, job.id, 1000, rules(&["command"])).await,
             Link::None
         ));
+    }
+
+    fn new_schedule(kind: ScheduleKind, due_at: i64, call: &str) -> NewSchedule {
+        NewSchedule {
+            kind,
+            text: "Check the oven".into(),
+            due_at,
+            now: 1000,
+            profile: "command".into(),
+            source_job: 1,
+            source_call: call.into(),
+            max_pending: 2,
+        }
+    }
+
+    fn created(c: ScheduleCreated) -> Schedule {
+        match c {
+            ScheduleCreated::Created(s) => s,
+            other => panic!("expected a new schedule, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn schedules_are_stored_once_per_call_and_capped() {
+        let db = Db::open_in_memory().unwrap();
+        let a = created(
+            db.create_schedule(new_schedule(ScheduleKind::Message, 2000, "toolu_1"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            (a.status.as_str(), a.due_at, a.job_id),
+            ("pending", 2000, None)
+        );
+        // The same call run again (at-least-once) finds it.
+        assert_eq!(
+            db.create_schedule(new_schedule(ScheduleKind::Message, 2500, "toolu_1"))
+                .await
+                .unwrap(),
+            ScheduleCreated::Existing(a.clone())
+        );
+        let b = created(
+            db.create_schedule(new_schedule(ScheduleKind::Request, 1500, "toolu_2"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            db.create_schedule(new_schedule(ScheduleKind::Message, 3000, "toolu_3"))
+                .await
+                .unwrap(),
+            ScheduleCreated::Full
+        );
+        // Soonest first.
+        let ids: Vec<i64> = db
+            .pending_schedules(10)
+            .await
+            .unwrap()
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, vec![b.id, a.id]);
+        // Cancelling frees a place; a cancelled one stays cancelled.
+        assert!(matches!(
+            db.cancel_schedule(a.id, 1100).await.unwrap(),
+            ScheduleCancelled::Cancelled(s) if s.status == "cancelled"
+        ));
+        assert!(matches!(
+            db.cancel_schedule(a.id, 1100).await.unwrap(),
+            ScheduleCancelled::NotPending(_)
+        ));
+        assert_eq!(
+            db.cancel_schedule(99, 1100).await.unwrap(),
+            ScheduleCancelled::Unknown
+        );
+        created(
+            db.create_schedule(new_schedule(ScheduleKind::Message, 3000, "toolu_3"))
+                .await
+                .unwrap(),
+        );
+    }
+
+    #[tokio::test]
+    async fn due_schedules_become_queued_jobs_once() {
+        let db = Db::open_in_memory().unwrap();
+        let s = created(
+            db.create_schedule(new_schedule(ScheduleKind::Request, 2000, "toolu_1"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(db.next_due(false).await.unwrap(), None);
+        assert_eq!(db.next_due(true).await.unwrap(), Some(2000));
+        assert!(db.due_schedules(1999, 10).await.unwrap().is_empty());
+        assert_eq!(db.due_schedules(2000, 10).await.unwrap().len(), 1);
+
+        let job_id = db.fire_schedule(s.id, 2010).await.unwrap().unwrap();
+        assert_eq!(db.fire_schedule(s.id, 2010).await.unwrap(), None);
+        assert!(db.due_schedules(3000, 10).await.unwrap().is_empty());
+        assert!(matches!(
+            db.cancel_schedule(s.id, 2011).await.unwrap(),
+            ScheduleCancelled::NotPending(s) if s.status == "fired" && s.job_id == Some(job_id)
+        ));
+
+        let job = ready(db.claim_next_job(2010, &[]).await.unwrap());
+        assert_eq!(job.id, job_id);
+        assert_eq!(job.transcript.as_deref(), Some("Check the oven"));
+        assert_eq!(job.transcript_source.as_deref(), Some("schedule"));
+        assert_eq!(job.trigger, "schedule");
+        assert_eq!(job.code_auth, None);
+        // Its time is the due time, not when it was queued.
+        assert_eq!(job.origin(), 2000);
+        assert_eq!(
+            job.schedule,
+            Some(ScheduledRun {
+                id: s.id,
+                kind: ScheduleKind::Request,
+                text: "Check the oven".into(),
+                due_at: 2000,
+                created_at: 1000,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn missed_schedules_are_dropped_and_cancelled_ones_never_fire() {
+        let db = Db::open_in_memory().unwrap();
+        let a = created(
+            db.create_schedule(new_schedule(ScheduleKind::Message, 2000, "toolu_1"))
+                .await
+                .unwrap(),
+        );
+        let b = created(
+            db.create_schedule(new_schedule(ScheduleKind::Message, 2000, "toolu_2"))
+                .await
+                .unwrap(),
+        );
+        db.cancel_schedule(b.id, 1500).await.unwrap();
+        assert_eq!(db.fire_schedule(b.id, 2000).await.unwrap(), None);
+        let dropped = db.drop_schedule(a.id, 9000).await.unwrap().unwrap();
+        assert_eq!(dropped.status, "dropped");
+        assert_eq!(db.drop_schedule(a.id, 9000).await.unwrap(), None);
+        assert_eq!(db.fire_schedule(a.id, 9000).await.unwrap(), None);
+        assert_eq!(db.queue_depth().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn schedules_survive_a_restart_and_old_databases_get_the_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v3.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            for m in [MIGRATION_1, MIGRATION_2, MIGRATION_3] {
+                c.execute_batch(m).unwrap();
+            }
+            c.execute(
+                "INSERT INTO deliveries (delivery_id, received_at, trigger, is_test, outcome, \
+                 phone_transcription, profile) VALUES ('d', 1000, 't', 0, 'queued', 'hi', 'command')",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO jobs (delivery_id, profile, status, next_attempt_at, created_at, updated_at) \
+                 VALUES ('d', 'command', 'queued', 1000, 1000, 1000)",
+                [],
+            )
+            .unwrap();
+        }
+        {
+            let db = Db::open(&path).unwrap();
+            let job = ready(db.claim_next_job(1000, &[]).await.unwrap());
+            assert_eq!(job.schedule, None);
+            created(
+                db.create_schedule(new_schedule(ScheduleKind::Message, 5000, "toolu_1"))
+                    .await
+                    .unwrap(),
+            );
+        }
+        // "Restarted": the schedule is still there and fires.
+        let db = Db::open(&path).unwrap();
+        let due = db.due_schedules(5000, 10).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert!(db.fire_schedule(due[0].id, 5001).await.unwrap().is_some());
     }
 }

@@ -19,6 +19,8 @@ POST /webhook (HMAC-signed multipart) -> SQLite job queue -> worker
      clear `confirm` passes)
   -> ntfy notification (result, problem, or Approve/Deny buttons)
   -> optionally the final reply spoken through Home Assistant TTS (`[reply.speech]`)
+  -> optionally built-in `ringmaster/*` tools schedule reminders and requests;
+     due schedules become jobs of the same queue (`[schedule]`)
 ```
 
 Jobs are durable: the conversation is saved after every step, so restarts,
@@ -31,15 +33,15 @@ outages and pending confirmations resume where they stopped.
 | `src/main.rs` | CLI: `serve`, `healthcheck`, `check-config`, `eval`; logging setup; the runtime (built by hand so `shutdown_timeout` drops stuck blocking threads) | new subcommands, `check-config` output |
 | `src/lib.rs` | `serve()`: wires config, secrets, DB (`open_db` retries and alerts instead of exiting), notifier and alert notifier, LLMs, MCP backend, worker, watchdog, HTTP; `run_service()`: runs them and shuts down within `server.shutdown_grace_secs` | start-up wiring, shutdown |
 | `src/health.rs` | `Health` (heartbeats, jobs in flight, failures, `BlockingTracker`, gauges, `/healthz` reasons, classifier/judge failure counts), `Condition`s, `AlertBook` (debounce, `alerts.json`), `Alerter`, `Watchdog` | alerts, health, gauges |
-| `src/config.rs` | TOML structs (`deny_unknown_fields`), defaults, validation, `Secrets::from_env`, `secret_from_env`, `mcp_headers`, provider resolution (`provider_settings`, `profile_llm`, `judge_llm`, `required_providers`), approval modes and backends (`ApprovalMode`, `ApprovalBackend`, `JudgeConfig`), `FollowUpConfig`, `SpeechConfig` (`[reply.speech]`, `is_entity_id`, `parse_quiet_hours`) | any config key |
+| `src/config.rs` | TOML structs (`deny_unknown_fields`), defaults, validation, `Secrets::from_env`, `secret_from_env`, `mcp_headers`, provider resolution (`provider_settings`, `profile_llm`, `judge_llm`, `required_providers`), approval modes and backends (`ApprovalMode`, `ApprovalBackend`, `JudgeConfig`), `FollowUpConfig`, `SpeechConfig` (`[reply.speech]`, `is_entity_id`, `parse_quiet_hours`), `ScheduleConfig` (`[schedule]`; the reserved `[[mcp_servers]]` name) | any config key |
 | `src/http.rs` | axum router: webhook, `/confirm/*`, `/healthz` (in-memory health + bounded ping), `/metrics` (refreshes health gauges) | routes |
 | `src/webhook.rs` | webhook handler (bounded by `STORE_TIMEOUT`): version, signature, refuse while the DB is corrupt, dedupe, multipart, audio write (`io_permits`), delivery + job insert | webhook behaviour |
 | `src/signature.rs` | HMAC-SHA256 signing string and constant-time verify | signature format |
-| `src/db.rs` | SQLite schema (`MIGRATION_1`, `SCHEMA_VERSION`), queue (atomic claim, quarantine of unreadable jobs, requeue of orphaned `running` jobs, `defer`), confirmations, audit log, retention, follow-up links (`link_follow_up`, `Link`, `LinkRules`, `set_reply`); `DbStatus` (every statement's error class), `health_check` (fresh-connection `quick_check` + write probe), `queue_stats` | persistence, migrations, DB health |
-| `src/worker.rs` | job loop: one task per job (`InFlight`, up to `worker_concurrency`), attempt deadline, panic isolation, max age, transcribe, follow-up check (`Agent::follow_up`, deferral while waiting), run agent, retry with back-off, notify, audio retention, the spoken reply after a finished job (`Worker::speak`, outside the attempt deadline) | job lifecycle |
+| `src/db.rs` | SQLite schema (`MIGRATION_1`, `SCHEMA_VERSION`), queue (atomic claim, quarantine of unreadable jobs, requeue of orphaned `running` jobs, `defer`), confirmations, audit log, retention, follow-up links (`link_follow_up`, `Link`, `LinkRules`, `set_reply`), schedules (`MIGRATION_4`, `create_schedule`, `cancel_schedule`, `due_schedules`, `fire_schedule`, `drop_schedule`, `Job::schedule`, `next_due` with schedules); `DbStatus` (every statement's error class), `health_check` (fresh-connection `quick_check` + write probe), `queue_stats` | persistence, migrations, DB health |
+| `src/worker.rs` | job loop: one task per job (`InFlight`, up to `worker_concurrency`), attempt deadline, panic isolation, max age, transcribe, follow-up check (`Agent::follow_up`, deferral while waiting), run agent, retry with back-off, notify, audio retention, the spoken reply after a finished job (`Worker::speak`, outside the attempt deadline), due schedules (`fire_schedules`, `late_limit`; reminder jobs delivered in `process`, `late_note`) | job lifecycle |
 | `src/stt.rs` | whisper-server client and fallback chain | transcription |
 | `src/audio.rs` | M4A (AAC-LC) to 16 kHz mono WAV in pure Rust (symphonia + hound); `Budget` (deadline and duration checked in the decode loop) and `Decoder` (size cap, semaphore, timeout; `with_fn` for tests) | audio decoding |
-| `src/agent.rs` | provider-neutral agent loop, `AgentState`, tool discovery, planning (`plan_call`), confirmations, tool execution, the capture guarantee (`guarantee`, `run_fallback`), follow-ups (`follow_up`, `open_window`, `follow_up_text`, `asks_question`, `starts_with_phrase`) | agent behaviour |
+| `src/agent.rs` | provider-neutral agent loop, `AgentState`, tool discovery, planning (`plan_call`), confirmations, tool execution, the capture guarantee (`guarantee`, `run_fallback`), follow-ups (`follow_up`, `open_window`, `follow_up_text`, `asks_question`, `starts_with_phrase`), the built-in schedule tools (`offers_schedule`, `builtin`, `with_schedule_note`, `scheduled_text`) | agent behaviour |
 | `src/capture.rs` | the capture guarantee's pieces: `Requirement` (a profile's compiled `require`: tool glob, result globs over text and structured content, `check`), `Fallback`, `title`, `fill` (`{{title}}`, `{{transcript}}`, `{{result:/pointer}}`), `CaptureLog` (persisted in `AgentState::capture`) | capture success criteria, fallback |
 | `src/policy.rs` | `Policies` (allow/confirm/ask/deny/code; argument conditions `when`/`when_any`/`unless` as JSON pointer -> case-insensitive glob; `matched`, `always_denies`) and per-profile `ToolFilter` globs | tool policy rules |
 | `src/authcode.rs` | spoken authorisation codes: `AuthCodes` (keyed HMAC tags, never plain codes; `scan` strips trigger + code into a marker, `scrub` strips code words), normalisation, `decide` (combine whisper and phone scans, lockout), `CodeAuth` ("code X until T") | code detection and redaction |
@@ -47,6 +49,7 @@ outages and pending confirmations resume where they stopped.
 | `src/judge.rs` | LLM approval judge: `JUDGE_SYSTEM_PROMPT`, `judge_message` (the fenced `document`), `ask` (the one judge request, used by production and the eval), `parse_judge_reply` (first JSON object), `Judge` (provider/model from `[approval.judge]`, bounded `judge`, pass rule, health reporting), `JudgeError` | judge prompt, judge approval |
 | `src/tools.rs` | `ToolBackend` trait (`housekeeping`), `McpBackend` (rmcp client; sessions closed when idle `MCP_SESSION_IDLE` or dead, bounded close), `ToolOutput` (text for the model, `structured` for checks), `to_defs` (sorted, sanitised names), `check_schema` | MCP integration |
 | `src/speech.rs` | spoken replies: `speak` (profile, delay and quiet-hours checks, then presence via `render_template` and `tts.speak` via `call_action`, all under `reply.speech.timeout_secs`), `prepare` (links and markdown out, `max_chars`), `resolve` (tool names with or without the LLM API prefix), `Spoken` outcomes | spoken replies |
+| `src/schedule.rs` | "do it later": the reserved server name `SERVER`, built-in tool definitions (`tools`), their default policies (`default_rules`), time parsing in `agent.timezone` (`due_time`, `parse_at`, `parse_in`), `describe`/`clock`, `clean_text` (code markers out), `Note` (persisted in `AgentState::scheduled`), `note_text` | schedules |
 | `src/confirm.rs` | `GET /confirm/{token}` page, `POST /confirm/{token}/{approve,deny}` | confirmation UX |
 | `src/notify.rs` | `Notifier` trait, ntfy client (`with_topic` for alerts), `Kind` (incl. `Alert`, `Recovered`), `LogNotifier` | notifications |
 | `src/claude.rs` | thin Anthropic Messages client (headers, usage metrics); legacy re-exports | Anthropic HTTP details |
@@ -172,7 +175,8 @@ outages and pending confirmations resume where they stopped.
    never edit `MIGRATION_1`, `MIGRATION_2` (codes: `deliveries.phone_code`,
    `jobs.code_auth`, `auth_code_failures`, `auth_code_lockouts`) or
    `MIGRATION_3` (follow-ups: `jobs.replied_at_ms`, `follow_up_until_ms`,
-   `conversation`, `follows`); each is one transaction including the
+   `conversation`, `follows`) or `MIGRATION_4` (the `schedules` table,
+   `jobs.schedule_id`); each is one transaction including the
    `user_version` bump.
 8. **Webhook verification and dedupe** (`src/webhook.rs`, `src/signature.rs`):
    - Version header must be `1`; the HMAC covers
@@ -461,6 +465,46 @@ outages and pending confirmations resume where they stopped.
     - Tests: the spoken-reply tests at the end of `tests/pipeline.rs`
       (`speech_harness`, a fake Home Assistant with `call_action` and
       `render_template`) and `src/speech.rs`.
+
+17. **Scheduling never approves anything, and nothing sleeps until a
+    schedule is due** (`src/schedule.rs`, `Agent::builtin`/`offers_schedule`,
+    `Worker::fire_schedules`, `Db::fire_schedule`).
+    - Off unless `schedule.enabled`. The built-in tools (`ringmaster/schedule`,
+      `list_scheduled`, `cancel_scheduled`) are added to discovery only for
+      jobs of a profile in `schedule.profiles` (never one with `require`) that
+      are not themselves made from a schedule (no chains); the profile's
+      `tools` globs and `[[tool_policies]]` apply as to any tool, checked
+      again when called (`Agent::builtin`). `schedule::default_rules` are
+      appended after the configured rules: reminders, list and cancel
+      `allow`; a request matches nothing, so `confirm`. `SERVER` is reserved:
+      `Config::validate` refuses an `[[mcp_servers]]` entry with that name.
+    - The stored text is the model's (`clean_text`: one line, code markers
+      out, `codes.scrub`), shown in the tool result, the Approve/Deny summary
+      and Ringmaster's note at the end of the reply (`AgentState::scheduled`,
+      `with_schedule_note`; `serde(default)`, skipped when empty, cleared on a
+      follow-up). One schedule per `(source_job, tool_use_id)`: a call run
+      again after a crash finds its schedule.
+    - Due schedules are found by the worker loop on every pass (and
+      `next_due` wakes it for the next one); `fire_schedule` turns one into a
+      delivery (`ringmaster-schedule-<id>`, gesture `schedule`, recorded at
+      the due time) and a queued job with the text as its transcript, source
+      `schedule`, in one transaction with marking it `fired`. From then on it
+      is an ordinary job (invariants 9 and 10). A message job is delivered
+      in `Worker::process` without the model; its speech uses the scheduling
+      profile and the due time as origin.
+    - A request job runs under the policies in force when it runs, with no
+      `CodeAuth` (a spoken code is never carried over, so `code` calls are
+      refused or, with `on_missing = "ask"`, asked), always in manual
+      approval mode (the classifier and judge never approve for it: its
+      transcript is not the user's words), never as a follow-up, and gets no
+      schedule tools. Its first message is `scheduled_text`.
+    - Missed: delivered with a "Late" note past `LATE_AFTER_SECS`; past
+      `schedule.max_late_secs` (a request: also its profile's max age,
+      `Worker::late_limit`) marked `dropped`, audited and the user notified
+      with its text ("Ringmaster: missed"). With `[schedule]` off nothing
+      fires and pending schedules wait.
+    - Tests: the schedule tests at the end of `tests/pipeline.rs`, the
+      schedule tests in `src/db.rs`, parsing in `src/schedule.rs`.
 
 Other behaviour to keep: `GET /confirm/*` never changes state; confirmation
 tokens are 256-bit, stored hashed (`hash_token`), single use, and expire after

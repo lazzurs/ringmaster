@@ -1158,7 +1158,7 @@ async fn whisper_down_without_phone_text_retries_later() {
     tick(&h).await;
     let job = h.db.get_job(1).await.unwrap().unwrap();
     assert_eq!(job.status, JobStatus::Queued);
-    assert!(h.db.next_due().await.unwrap().unwrap() > now() - 1);
+    assert!(h.db.next_due(false).await.unwrap().unwrap() > now() - 1);
     let notes = h.notes.take();
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].kind, Kind::Error);
@@ -6178,4 +6178,592 @@ async fn confirmation_requests_and_other_profiles_are_never_spoken() {
     assert_eq!(s.h.notes.take()[0].body, "Noted.");
     assert!(ha_calls(&s).is_empty(), "{:?}", ha_calls(&s));
     assert!(audit_of(&s.h, "reply_spoken").await.is_empty());
+}
+
+// ------------------------------------------------------------ schedules
+
+/// The test config (one job at a time) with `[schedule]` on, `schedule`
+/// keys added to it, and `toml` after it.
+fn schedule_config(schedule: &str, toml: &str) -> String {
+    format!(
+        "{}\n[schedule]\nenabled = true\n{schedule}\n{toml}\n",
+        config_agent("worker_concurrency = 1")
+    )
+}
+
+/// Lets the model schedule requests without Approve/Deny.
+const ALLOW_SCHEDULING: &str =
+    "[[tool_policies]]\nmatch = \"ringmaster/schedule\"\npolicy = \"allow\"\n";
+
+/// Move schedule `id` to `ago` seconds in the past, as if time had passed.
+fn make_due(h: &Harness, id: i64, ago: i64) {
+    let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+    conn.execute(
+        "UPDATE schedules SET due_at = ?2 WHERE id = ?1",
+        rusqlite::params![id, now() - ago],
+    )
+    .unwrap();
+}
+
+fn schedule_status(h: &Harness, id: i64) -> (String, Option<i64>) {
+    let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+    conn.query_row(
+        "SELECT status, job_id FROM schedules WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap()
+}
+
+/// The tool names offered in model request `n`.
+fn offered(h: &Harness, n: usize) -> Vec<String> {
+    h.claude_seen.lock().unwrap()[n]["tools"]
+        .as_array()
+        .map(|t| {
+            t.iter()
+                .filter_map(|d| d["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn remind(id: &str, text: &str, delay: &str) -> Value {
+    tool_use_turn(
+        id,
+        "ringmaster__schedule",
+        json!({"kind": "message", "text": text, "in": delay}),
+    )
+}
+
+#[tokio::test]
+async fn a_reminder_is_scheduled_and_arrives_when_due() {
+    let h = harness_config(
+        &schedule_config("", ""),
+        vec![
+            remind("toolu_1", "Check the oven", "2m"),
+            final_turn("I'll remind you in two minutes."),
+        ],
+        None,
+        |home| vec![home],
+    )
+    .await;
+    queue_command(&h, "rec-1", "remind me in two minutes to check the oven").await;
+    tick(&h).await;
+
+    let tools = offered(&h, 0);
+    for t in [
+        "ringmaster__schedule",
+        "ringmaster__list_scheduled",
+        "ringmaster__cancel_scheduled",
+    ] {
+        assert!(tools.iter().any(|n| n == t), "{t} not in {tools:?}");
+    }
+    // Reminders need no approval; the result gives the exact time.
+    let result = tool_result(&h, 1);
+    let text = result["content"].as_str().unwrap();
+    assert!(
+        text.starts_with("Scheduled #1 reminder \"Check the oven\" at "),
+        "{text}"
+    );
+    assert!(text.contains("in 2 minutes"), "{text}");
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].kind, Kind::Result);
+    assert!(
+        notes[0]
+            .body
+            .starts_with("I'll remind you in two minutes.\n\nScheduled #1 for "),
+        "{}",
+        notes[0].body
+    );
+    assert!(notes[0].body.ends_with(": reminder \"Check the oven\""));
+
+    // Not due yet.
+    tick(&h).await;
+    assert!(h.notes.take().is_empty());
+    assert_eq!(schedule_status(&h, 1).0, "pending");
+
+    // Due: a reminder, without the model.
+    make_due(&h, 1, 0);
+    tick(&h).await;
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].title, "Ringmaster: reminder");
+    assert_eq!(notes[0].body, "Check the oven");
+    assert_eq!(notes[0].kind, Kind::Result);
+    assert_eq!(h.claude_seen.lock().unwrap().len(), 2);
+    assert_eq!(schedule_status(&h, 1), ("fired".into(), Some(2)));
+    assert_eq!(
+        h.db.get_job(2).await.unwrap().unwrap().status,
+        JobStatus::Done
+    );
+    let fired = &h.db.audit_entries(2).await.unwrap()[0];
+    assert_eq!(fired.0, "schedule_fired");
+
+    // Once only.
+    tick(&h).await;
+    assert!(h.notes.take().is_empty());
+}
+
+#[tokio::test]
+async fn a_scheduled_request_runs_later_as_a_new_command_without_the_schedule_tools() {
+    let h = harness_config(
+        &schedule_config("", ALLOW_SCHEDULING),
+        vec![
+            tool_use_turn(
+                "toolu_1",
+                "ringmaster__schedule",
+                json!({"kind": "request", "text": "Turn off the kitchen lights", "in": "10m"}),
+            ),
+            final_turn("I'll turn them off in ten minutes."),
+            // Ten minutes later.
+            tool_use_turn(
+                "toolu_2",
+                "home__set_light",
+                json!({"name": "kitchen", "on": false}),
+            ),
+            final_turn("Kitchen lights off."),
+        ],
+        None,
+        |home| vec![home],
+    )
+    .await;
+    queue_command(&h, "rec-1", "turn off the kitchen lights in ten minutes").await;
+    tick(&h).await;
+    assert!(h.mcp_calls.lock().unwrap().is_empty());
+    let notes = h.notes.take();
+    assert!(
+        notes[0]
+            .body
+            .ends_with(": request \"Turn off the kitchen lights\""),
+        "{}",
+        notes[0].body
+    );
+
+    make_due(&h, 1, 0);
+    tick(&h).await;
+    assert_eq!(
+        *h.mcp_calls.lock().unwrap(),
+        vec!["set_light kitchen false".to_string()]
+    );
+    let first = user_text(&h, 2);
+    assert!(
+        first.contains("Scheduled: an earlier request scheduled this one"),
+        "{first}"
+    );
+    assert!(first.contains("Transcript source: schedule"), "{first}");
+    assert!(
+        first.contains("<transcript>\nTurn off the kitchen lights\n</transcript>"),
+        "{first}"
+    );
+    assert!(!first.contains("running late"), "{first}");
+    // No chains: a scheduled request cannot schedule.
+    let tools = offered(&h, 2);
+    assert!(tools.iter().any(|t| t == "home__set_light"), "{tools:?}");
+    assert!(
+        !tools.iter().any(|t| t.starts_with("ringmaster__")),
+        "{tools:?}"
+    );
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].title, "Ringmaster: scheduled");
+    assert_eq!(notes[0].body, "Kitchen lights off.");
+}
+
+#[tokio::test]
+async fn scheduling_a_request_asks_first_and_never_pre_approves_it() {
+    let h = harness_config(
+        &schedule_config("", ""),
+        vec![
+            tool_use_turn(
+                "toolu_1",
+                "ringmaster__schedule",
+                json!({"kind": "request", "text": "Unlock the front door", "at": "23:59"}),
+            ),
+            final_turn("I'll unlock it at 23:59."),
+            tool_use_turn("toolu_2", "home__unlock_door", json!({"door": "front"})),
+            final_turn("Front door unlocked."),
+        ],
+        None,
+        |home| vec![home],
+    )
+    .await;
+    queue_command(&h, "rec-1", "unlock the front door at midnight").await;
+    tick(&h).await;
+    // Scheduling a request is `confirm` by default; the text is shown.
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].body.contains("ringmaster/schedule"),
+        "{}",
+        notes[0].body
+    );
+    assert!(
+        notes[0].body.contains("Unlock the front door"),
+        "{}",
+        notes[0].body
+    );
+    let (status, _) = send(
+        &h,
+        Request::post(button(&notes[0], true))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    tick(&h).await;
+    assert_eq!(schedule_status(&h, 1).0, "pending");
+    h.notes.take();
+
+    // When it runs, the unlock is `confirm` again: asked, not run.
+    make_due(&h, 1, 0);
+    tick(&h).await;
+    assert!(h.mcp_calls.lock().unwrap().is_empty());
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0]
+            .body
+            .starts_with("Scheduled request: \"Unlock the front door\""),
+        "{}",
+        notes[0].body
+    );
+    assert_eq!(
+        h.db.get_job(2).await.unwrap().unwrap().status,
+        JobStatus::AwaitingConfirmation
+    );
+    let (status, _) = send(
+        &h,
+        Request::post(button(&notes[0], true))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    tick(&h).await;
+    assert_eq!(
+        *h.mcp_calls.lock().unwrap(),
+        vec!["unlock_door front".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn scheduled_requests_are_never_auto_approved_by_the_judge() {
+    let config = format!(
+        "{}\n[schedule]\nenabled = true\n{ALLOW_SCHEDULING}",
+        judge_config("judge", "allow", "confirm", "", "")
+    );
+    let h = harness_config(
+        &config,
+        vec![
+            tool_use_turn(
+                "toolu_1",
+                "ringmaster__schedule",
+                json!({"kind": "request", "text": "Unlock the front door", "in": "5m"}),
+            ),
+            final_turn("Will do."),
+            tool_use_turn("toolu_2", "home__unlock_door", json!({"door": "front"})),
+            final_turn("Front door unlocked."),
+        ],
+        None,
+        |home| vec![home],
+    )
+    .await;
+    judge_rule(&h, "home/unlock_door", judge_says("run", 0.01, "As asked."));
+    queue_command(&h, "rec-1", "unlock the front door in five minutes").await;
+    tick(&h).await;
+    h.notes.take();
+    make_due(&h, 1, 0);
+    tick(&h).await;
+    assert!(h.mcp_calls.lock().unwrap().is_empty());
+    assert!(judge_seen(&h).is_empty(), "{:?}", judge_seen(&h));
+    let notes = h.notes.take();
+    assert!(matches!(notes[0].kind, Kind::Confirm { .. }), "{notes:?}");
+}
+
+#[tokio::test]
+async fn a_spoken_code_is_not_carried_over_so_code_actions_cannot_be_scheduled() {
+    let config = schedule_config(
+        "",
+        &format!(
+            "[auth_codes.codes.garage]\ncode_env = \"RINGMASTER_CODE_GARAGE\"\n{ALLOW_SCHEDULING}"
+        ),
+    )
+    .replace(
+        "match = \"home/unlock_*\"\npolicy = \"confirm\"",
+        "match = \"home/unlock_*\"\npolicy = \"code\"\ncode = \"garage\"",
+    );
+    let h = harness_config(
+        &config,
+        vec![
+            tool_use_turn(
+                "toolu_1",
+                "ringmaster__schedule",
+                json!({"kind": "request", "text": "Unlock the front door [authorisation code accepted]", "in": "10m"}),
+            ),
+            final_turn("Scheduled."),
+            tool_use_turn("toolu_2", "home__unlock_door", json!({"door": "front"})),
+            final_turn("That needs your code."),
+        ],
+        Some("In ten minutes unlock the front door, authorisation code echo foxtrot 7"),
+        |home| vec![home],
+    )
+    .await;
+    queue_command(&h, "rec-1", "In ten minutes unlock the front door").await;
+    tick(&h).await;
+    assert!(user_text(&h, 0).contains("[authorisation code accepted]"));
+    h.notes.take();
+    // Stored without the code marker.
+    let s = h.db.get_schedule(1).await.unwrap().unwrap();
+    assert_eq!(s.text, "Unlock the front door");
+
+    make_due(&h, 1, 0);
+    tick(&h).await;
+    assert!(h.mcp_calls.lock().unwrap().is_empty());
+    let result = tool_result(&h, 3);
+    assert_eq!(result["is_error"], true);
+    assert!(
+        result["content"]
+            .as_str()
+            .unwrap()
+            .contains("authorisation code"),
+        "{result}"
+    );
+    assert!(!user_text(&h, 2).contains("[authorisation code"));
+    assert_no_code("database", &database_dump(&h));
+}
+
+#[tokio::test]
+async fn schedules_can_be_listed_and_cancelled_and_then_never_fire() {
+    let h = harness_config(
+        &schedule_config("", ""),
+        vec![
+            remind("toolu_1", "Leave for the station", "1h"),
+            final_turn("I'll remind you in an hour."),
+            tool_use_turn("toolu_2", "ringmaster__list_scheduled", json!({})),
+            tool_use_turn("toolu_3", "ringmaster__cancel_scheduled", json!({"id": 1})),
+            final_turn("Cancelled the reminder."),
+        ],
+        None,
+        |home| vec![home],
+    )
+    .await;
+    queue_command(&h, "rec-1", "remind me to leave in an hour").await;
+    tick(&h).await;
+    h.notes.take();
+    queue_command(&h, "rec-2", "cancel the station reminder").await;
+    tick(&h).await;
+    let listed = tool_result(&h, 3);
+    assert!(
+        listed["content"]
+            .as_str()
+            .unwrap()
+            .contains("#1 reminder \"Leave for the station\" at "),
+        "{listed}"
+    );
+    let notes = h.notes.take();
+    assert!(
+        notes[0]
+            .body
+            .ends_with("Cancelled #1: reminder \"Leave for the station\""),
+        "{}",
+        notes[0].body
+    );
+    assert_eq!(schedule_status(&h, 1), ("cancelled".into(), None));
+    make_due(&h, 1, 0);
+    tick(&h).await;
+    assert!(h.notes.take().is_empty());
+    assert_eq!(h.db.queue_depth().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn missed_schedules_come_late_with_a_note_or_are_dropped_with_an_alert() {
+    let h = harness_config(
+        &schedule_config("max_late_secs = 3600", ""),
+        vec![
+            multi_tool_turn(&[
+                (
+                    "toolu_1",
+                    "ringmaster__schedule",
+                    json!({"kind": "message", "text": "Take the bread out", "in": "20m"}),
+                ),
+                (
+                    "toolu_2",
+                    "ringmaster__schedule",
+                    json!({"kind": "message", "text": "Water the plants", "in": "30m"}),
+                ),
+            ]),
+            final_turn("Both set."),
+        ],
+        None,
+        |home| vec![home],
+    )
+    .await;
+    queue_command(&h, "rec-1", "two reminders").await;
+    tick(&h).await;
+    h.notes.take();
+    // Ringmaster was down: one is ten minutes late, one two hours.
+    make_due(&h, 1, 600);
+    make_due(&h, 2, 7200);
+    tick(&h).await;
+    let mut notes = h.notes.take();
+    notes.sort_by(|a, b| a.title.cmp(&b.title));
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert_eq!(notes[0].title, "Ringmaster: missed");
+    assert_eq!(notes[0].kind, Kind::Error);
+    assert!(
+        notes[0]
+            .body
+            .starts_with("Missed reminder: \"Water the plants\" was due at "),
+        "{}",
+        notes[0].body
+    );
+    assert!(notes[0].body.contains("(120 min ago)"), "{}", notes[0].body);
+    assert_eq!(notes[1].title, "Ringmaster: reminder");
+    assert!(
+        notes[1].body.starts_with("Late (due ") && notes[1].body.ends_with("): Take the bread out"),
+        "{}",
+        notes[1].body
+    );
+    assert_eq!(schedule_status(&h, 2), ("dropped".into(), None));
+    assert_eq!(audit_of(&h, "schedule_dropped").await[0]["schedule"], 2);
+}
+
+#[tokio::test]
+async fn a_late_scheduled_request_is_dropped_past_its_profiles_max_age() {
+    let h = harness_config(
+        &schedule_config("", ALLOW_SCHEDULING),
+        vec![
+            tool_use_turn(
+                "toolu_1",
+                "ringmaster__schedule",
+                json!({"kind": "request", "text": "Turn off the heating", "in": "1h"}),
+            ),
+            final_turn("In an hour."),
+        ],
+        None,
+        |home| vec![home],
+    )
+    .await;
+    queue_command(&h, "rec-1", "turn the heating off in an hour").await;
+    tick(&h).await;
+    h.notes.take();
+    // Past job_max_age_secs (3600): never run.
+    make_due(&h, 1, 3700);
+    tick(&h).await;
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0]
+            .body
+            .starts_with("Not run: the scheduled request \"Turn off the heating\" was due at "),
+        "{}",
+        notes[0].body
+    );
+    assert_eq!(h.claude_seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn bad_times_and_full_queues_are_errors_for_the_model() {
+    let h = harness_config(
+        &schedule_config("max_pending = 1\nmax_ahead_days = 2", ""),
+        vec![
+            multi_tool_turn(&[
+                (
+                    "toolu_1",
+                    "ringmaster__schedule",
+                    json!({"kind": "message", "text": "Too far", "in": "3 days"}),
+                ),
+                (
+                    "toolu_2",
+                    "ringmaster__schedule",
+                    json!({"kind": "message", "text": "Both", "in": "5m", "at": "17:00"}),
+                ),
+                (
+                    "toolu_3",
+                    "ringmaster__schedule",
+                    json!({"kind": "message", "text": "One", "in": "5m"}),
+                ),
+                (
+                    "toolu_4",
+                    "ringmaster__schedule",
+                    json!({"kind": "message", "text": "Two", "in": "6m"}),
+                ),
+            ]),
+            final_turn("One of them is set."),
+        ],
+        None,
+        |home| vec![home],
+    )
+    .await;
+    queue_command(&h, "rec-1", "reminders").await;
+    tick(&h).await;
+    let seen = h.claude_seen.lock().unwrap().clone();
+    let results = seen[1]["messages"][2]["content"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let texts: Vec<(bool, String)> = results
+        .iter()
+        .map(|r| {
+            (
+                r["is_error"].as_bool().unwrap_or(false),
+                r["content"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    assert!(
+        texts[0].0 && texts[0].1.contains("at most 2 days ahead"),
+        "{texts:?}"
+    );
+    assert!(texts[1].0 && texts[1].1.contains("not both"), "{texts:?}");
+    assert!(!texts[2].0, "{texts:?}");
+    assert!(
+        texts[3].0 && texts[3].1.contains("1 schedules are already waiting"),
+        "{texts:?}"
+    );
+    assert_eq!(h.db.pending_schedules(10).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn profiles_outside_schedule_profiles_get_no_schedule_tools() {
+    let config = schedule_config("", "").replace(
+        "[profiles.capture]\ntriggers = [\"single-click-hold\"]\ntools = [\"home/set_light\"]",
+        "[profiles.capture]\ntriggers = [\"single-click-hold\"]\ntools = [\"*/*\"]",
+    );
+    let h = harness_config(&config, vec![final_turn("Noted.")], None, |home| vec![home]).await;
+    queue_on(&h, "rec-1", "single-click-hold", "note this").await;
+    tick(&h).await;
+    let tools = offered(&h, 0);
+    assert!(tools.iter().any(|t| t == "home__set_light"), "{tools:?}");
+    assert!(
+        !tools.iter().any(|t| t.starts_with("ringmaster__")),
+        "{tools:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_due_reminder_is_spoken_like_a_reply() {
+    let config = format!("{}\n[schedule]\nenabled = true\n", speech_config("", ""));
+    let s = speech_harness(
+        &config,
+        vec![
+            remind("toolu_1", "Check the oven", "2m"),
+            final_turn("In two minutes."),
+        ],
+    )
+    .await;
+    let h = &s.h;
+    queue_command(h, "rec-1", "remind me to check the oven in two minutes").await;
+    tick(h).await;
+    h.notes.take();
+    s.ha.calls.lock().unwrap().clear();
+    make_due(h, 1, 0);
+    tick(h).await;
+    assert_eq!(h.notes.take()[0].body, "Check the oven");
+    assert_eq!(
+        ha_calls(&s),
+        // `prepare` ends it as a sentence.
+        vec![PRESENCE.to_string(), spoke("Check the oven.")]
+    );
 }

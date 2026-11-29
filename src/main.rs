@@ -354,6 +354,16 @@ async fn run(cli: Cli) -> ExitCode {
                         f.max_follow_ups
                     );
                 }
+                let sc = &c.schedule;
+                if sc.enabled {
+                    println!(
+                        "  schedules: for {}; up to {} waiting, {} days ahead; dropped when {} s late",
+                        sc.profiles.join(", "),
+                        sc.max_pending,
+                        sc.max_ahead_days,
+                        sc.max_late_secs
+                    );
+                }
                 let s = &c.reply.speech;
                 if s.enabled {
                     let when = s

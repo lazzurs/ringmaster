@@ -21,6 +21,7 @@ pub mod judge;
 pub mod llm;
 pub mod notify;
 pub mod policy;
+pub mod schedule;
 pub mod signature;
 pub mod speech;
 pub mod stt;
