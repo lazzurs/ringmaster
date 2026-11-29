@@ -30,15 +30,15 @@ outages and pending confirmations resume where they stopped.
 | `src/main.rs` | CLI: `serve`, `healthcheck`, `check-config`, `eval`; logging setup; the runtime (built by hand so `shutdown_timeout` drops stuck blocking threads) | new subcommands, `check-config` output |
 | `src/lib.rs` | `serve()`: wires config, secrets, DB (`open_db` retries and alerts instead of exiting), notifier and alert notifier, LLMs, MCP backend, worker, watchdog, HTTP; `run_service()`: runs them and shuts down within `server.shutdown_grace_secs` | start-up wiring, shutdown |
 | `src/health.rs` | `Health` (heartbeats, jobs in flight, failures, `BlockingTracker`, gauges, `/healthz` reasons, classifier/judge failure counts), `Condition`s, `AlertBook` (debounce, `alerts.json`), `Alerter`, `Watchdog` | alerts, health, gauges |
-| `src/config.rs` | TOML structs (`deny_unknown_fields`), defaults, validation, `Secrets::from_env`, `secret_from_env`, `mcp_headers`, provider resolution (`provider_settings`, `profile_llm`, `judge_llm`, `required_providers`), approval modes and backends (`ApprovalMode`, `ApprovalBackend`, `JudgeConfig`) | any config key |
+| `src/config.rs` | TOML structs (`deny_unknown_fields`), defaults, validation, `Secrets::from_env`, `secret_from_env`, `mcp_headers`, provider resolution (`provider_settings`, `profile_llm`, `judge_llm`, `required_providers`), approval modes and backends (`ApprovalMode`, `ApprovalBackend`, `JudgeConfig`), `FollowUpConfig` | any config key |
 | `src/http.rs` | axum router: webhook, `/confirm/*`, `/healthz` (in-memory health + bounded ping), `/metrics` (refreshes health gauges) | routes |
 | `src/webhook.rs` | webhook handler (bounded by `STORE_TIMEOUT`): version, signature, refuse while the DB is corrupt, dedupe, multipart, audio write (`io_permits`), delivery + job insert | webhook behaviour |
 | `src/signature.rs` | HMAC-SHA256 signing string and constant-time verify | signature format |
-| `src/db.rs` | SQLite schema (`MIGRATION_1`, `SCHEMA_VERSION`), queue (atomic claim, quarantine of unreadable jobs, requeue of orphaned `running` jobs), confirmations, audit log, retention; `DbStatus` (every statement's error class), `health_check` (fresh-connection `quick_check` + write probe), `queue_stats` | persistence, migrations, DB health |
-| `src/worker.rs` | job loop: one task per job (`InFlight`, up to `worker_concurrency`), attempt deadline, panic isolation, max age, transcribe, run agent, retry with back-off, notify, audio retention | job lifecycle |
+| `src/db.rs` | SQLite schema (`MIGRATION_1`, `SCHEMA_VERSION`), queue (atomic claim, quarantine of unreadable jobs, requeue of orphaned `running` jobs, `defer`), confirmations, audit log, retention, follow-up links (`link_follow_up`, `Link`, `LinkRules`, `set_reply`); `DbStatus` (every statement's error class), `health_check` (fresh-connection `quick_check` + write probe), `queue_stats` | persistence, migrations, DB health |
+| `src/worker.rs` | job loop: one task per job (`InFlight`, up to `worker_concurrency`), attempt deadline, panic isolation, max age, transcribe, follow-up check (`Agent::follow_up`, deferral while waiting), run agent, retry with back-off, notify, audio retention | job lifecycle |
 | `src/stt.rs` | whisper-server client and fallback chain | transcription |
 | `src/audio.rs` | M4A (AAC-LC) to 16 kHz mono WAV in pure Rust (symphonia + hound); `Budget` (deadline and duration checked in the decode loop) and `Decoder` (size cap, semaphore, timeout; `with_fn` for tests) | audio decoding |
-| `src/agent.rs` | provider-neutral agent loop, `AgentState`, tool discovery, planning (`plan_call`), confirmations, tool execution, the capture guarantee (`guarantee`, `run_fallback`) | agent behaviour |
+| `src/agent.rs` | provider-neutral agent loop, `AgentState`, tool discovery, planning (`plan_call`), confirmations, tool execution, the capture guarantee (`guarantee`, `run_fallback`), follow-ups (`follow_up`, `open_window`, `follow_up_text`, `asks_question`, `starts_with_phrase`) | agent behaviour |
 | `src/capture.rs` | the capture guarantee's pieces: `Requirement` (a profile's compiled `require`: tool glob, result globs over text and structured content, `check`), `Fallback`, `title`, `fill` (`{{title}}`, `{{transcript}}`, `{{result:/pointer}}`), `CaptureLog` (persisted in `AgentState::capture`) | capture success criteria, fallback |
 | `src/policy.rs` | `Policies` (allow/confirm/ask/deny/code; argument conditions `when`/`when_any`/`unless` as JSON pointer -> case-insensitive glob; `matched`, `always_denies`) and per-profile `ToolFilter` globs | tool policy rules |
 | `src/authcode.rs` | spoken authorisation codes: `AuthCodes` (keyed HMAC tags, never plain codes; `scan` strips trigger + code into a marker, `scrub` strips code words), normalisation, `decide` (combine whisper and phone scans, lockout), `CodeAuth` ("code X until T") | code detection and redaction |
@@ -167,9 +167,11 @@ outages and pending confirmations resume where they stopped.
    decodes no longer blocks the queue (invariant 9), but the job is
    quarantined and the user's request is dropped, so this still matters.
    Schema changes go in a new migration with a bumped `SCHEMA_VERSION`;
-   never edit `MIGRATION_1` or `MIGRATION_2` (codes: `deliveries.phone_code`,
-   `jobs.code_auth`, `auth_code_failures`, `auth_code_lockouts`; one
-   transaction including the `user_version` bump).
+   never edit `MIGRATION_1`, `MIGRATION_2` (codes: `deliveries.phone_code`,
+   `jobs.code_auth`, `auth_code_failures`, `auth_code_lockouts`) or
+   `MIGRATION_3` (follow-ups: `jobs.replied_at_ms`, `follow_up_until_ms`,
+   `conversation`, `follows`); each is one transaction including the
+   `user_version` bump.
 8. **Webhook verification and dedupe** (`src/webhook.rs`, `src/signature.rs`):
    - Version header must be `1`; the HMAC covers
      `v1\n{timestamp}\n{delivery_id}\n{trigger}\n{1|0}\n` + raw body, is
@@ -399,6 +401,37 @@ outages and pending confirmations resume where they stopped.
       has none and the job behaves exactly as before. Tests: the capture
       tests at the end of `tests/pipeline.rs` (a fake MCP for Cloud Deck),
       `capture_records_round_trip_and_old_states_have_none`.
+
+15. **A follow-up never fails a recording and never extends a job twice**
+    (`Agent::follow_up`/`open_window` in `src/agent.rs`, `Db::link_follow_up`,
+    `Worker::process`).
+    - Off unless `agent.follow_up.enabled`. A final reply records
+      `jobs.replied_at_ms`; a question (or any reply with `after = "any"`)
+      below `max_follow_ups` also sets `follow_up_until_ms`; a question's
+      notification then ends with "(Waiting for your answer until HH:MM.)".
+    - A new job with no `AgentState` (after transcription and code
+      stripping, so the model only sees the stripped text) is linked in one
+      `IMMEDIATE` transaction: the latest reply of the eligible profiles at
+      or before its recording time must have an open window; the job then
+      continues the conversation's head (the job nobody `follows`). Head
+      queued/running: `Link::Wait`, the job is `defer`red (status queued,
+      attempt not counted, `FOLLOW_UP_POLL_SECS`) and takes no slot while
+      waiting, bounded by `Worker::follow_up_wait_until`. Anything else
+      that prevents it (awaiting confirmation, failed, unreadable or not a
+      plain final reply, other profile, limit, "new request", a DB error)
+      is `follow_up_fallback` and runs the job as a new conversation.
+    - A continuation copies the head's state (provider, model, effort,
+      system prompt, tools and messages unchanged, invariant 2), clears
+      `final_text`, `pending`, `iterations`, `auto_approved`,
+      `code_authorised` and `capture`, bumps `follow_ups`, appends
+      `follow_up_text` as a user message (volatile context stays in user
+      messages, invariant 3), saves it, and runs under the head's profile.
+      `CodeAuth` is the follow-up's own. A job linked before it saved its
+      state links to the same head again.
+    - Profiles with `require` are never continued and never continue.
+      `AgentState::follow_ups` is `serde(default)` and skipped when 0;
+      columns come from `MIGRATION_3`. Tests: the follow-up tests at the end
+      of `tests/pipeline.rs` and in `src/db.rs`.
 
 Other behaviour to keep: `GET /confirm/*` never changes state; confirmation
 tokens are 256-bit, stored hashed (`hash_token`), single use, and expire after

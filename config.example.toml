@@ -127,6 +127,29 @@ attempt_timeout_secs = 900
 # the rest (1-16). With more than 1, jobs may finish out of order.
 worker_concurrency = 2
 
+# Follow-ups (off by default): when a reply asks you something ("Which board,
+# Inbox or Shopping?"), a recording made within window_secs of it continues
+# that conversation instead of starting a new one, with the original
+# profile, tools, model and system prompt. The reply says until when it waits
+# for your answer. Starting a recording with one of new_request_phrases
+# starts a new conversation instead. Captures (profiles with `require`) are
+# never continued. Approve/Deny stay on ntfy: a recording does not answer a
+# confirmation request.
+[agent.follow_up]
+enabled = true
+# How long after the reply a recording counts as a follow-up (1-3600).
+window_secs = 180
+# true: only a recording on the same gesture's profile continues the
+# conversation. false: any gesture whose profile has no `require` does, and
+# runs with the original profile's tools.
+same_profile_only = true
+# question: only replies that ask something wait for an answer; any: every
+# reply does (a later recording within the window becomes the next turn).
+after = "question"
+# Follow-ups per conversation (1-20), so a conversation cannot grow for ever.
+max_follow_ups = 5
+new_request_phrases = ["new request", "start over", "new conversation"]
+
 [retention]
 audio_days = 30
 
