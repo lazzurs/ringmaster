@@ -11,6 +11,8 @@ from a smart ring into actions:
 ```
 POST /webhook (HMAC-signed multipart) -> SQLite job queue -> worker
   -> whisper.cpp /inference (primary, fallback, then the phone's transcript)
+  -> optionally a spoken keyword switches the profile (`keywords`,
+     `keyword_gestures`; only on the gestures a profile lists)
   -> LLM agent loop (Anthropic native; OpenAI/Mistral/OpenRouter chat completions; Ollama /api/chat)
   -> MCP tools over streamable HTTP, gated by allow/confirm/ask/deny/code policies
      (on the tool name and optionally its arguments; `code` needs a spoken
@@ -35,13 +37,14 @@ outages and pending confirmations resume where they stopped.
 | `src/main.rs` | CLI: `serve`, `healthcheck`, `check-config`, `eval`, `brief run`; logging setup; the runtime (built by hand so `shutdown_timeout` drops stuck blocking threads) | new subcommands, `check-config` output |
 | `src/lib.rs` | `serve()`: wires config, secrets, DB (`open_db` retries and alerts instead of exiting), notifier and alert notifier, LLMs, MCP backend, worker, watchdog, HTTP; `run_service()`: runs them and shuts down within `server.shutdown_grace_secs` | start-up wiring, shutdown |
 | `src/health.rs` | `Health` (heartbeats, jobs in flight, failures, `BlockingTracker`, gauges, `/healthz` reasons, classifier/judge failure counts), `Condition`s, `AlertBook` (debounce, `alerts.json`), `Alerter`, `Watchdog` | alerts, health, gauges |
-| `src/config.rs` | TOML structs (`deny_unknown_fields`), defaults, validation, `Secrets::from_env`, `secret_from_env`, `mcp_headers`, provider resolution (`provider_settings`, `profile_llm`, `judge_llm`, `required_providers`), approval modes and backends (`ApprovalMode`, `ApprovalBackend`, `JudgeConfig`), `FollowUpConfig`, `SpeechConfig` (`[reply.speech]`, `is_entity_id`, `parse_quiet_hours`), `ScheduleConfig` (`[schedule]`; the reserved `[[mcp_servers]]` name), `BriefConfig` (`[[briefs]]`; `prune_briefs` keeps the good ones in `valid_briefs`, `Config::brief`) | any config key |
+| `src/config.rs` | TOML structs (`deny_unknown_fields`), defaults, validation, `Secrets::from_env`, `secret_from_env`, `mcp_headers`, provider resolution (`provider_settings`, `profile_llm`, `judge_llm`, `required_providers`), approval modes and backends (`ApprovalMode`, `ApprovalBackend`, `JudgeConfig`), `FollowUpConfig`, `SpeechConfig` (`[reply.speech]`, `is_entity_id`, `parse_quiet_hours`), `ScheduleConfig` (`[schedule]`; the reserved `[[mcp_servers]]` name), `BriefConfig` (`[[briefs]]`; `prune_briefs` keeps the good ones in `valid_briefs`, `Config::brief`), profile keywords (`ProfileConfig::keywords`/`keyword_gestures`, `validate_keywords`, `profile_order` from the TOML spans, `profiles_in_order`, `in_order`, `keyword_route`, `profiles_from_toml` for the eval) | any config key |
 | `src/http.rs` | axum router: webhook, `/confirm/*`, `/healthz` (in-memory health + bounded ping), `/metrics` (refreshes health gauges) | routes |
 | `src/webhook.rs` | webhook handler (bounded by `STORE_TIMEOUT`): version, signature, refuse while the DB is corrupt, dedupe, multipart, audio write (`io_permits`), delivery + job insert | webhook behaviour |
 | `src/signature.rs` | HMAC-SHA256 signing string and constant-time verify | signature format |
-| `src/db.rs` | SQLite schema (`MIGRATION_1`, `SCHEMA_VERSION`), queue (atomic claim, quarantine of unreadable jobs, requeue of orphaned `running` jobs, `defer`), confirmations, audit log, retention, follow-up links (`link_follow_up`, `Link`, `LinkRules`, `set_reply`), schedules (`MIGRATION_4`, `create_schedule`, `cancel_schedule`, `due_schedules`, `fire_schedule`, `drop_schedule`, `Job::schedule`, `next_due` with schedules), briefs (`MIGRATION_5`: `brief_runs`, `jobs.brief_run_id`; `brief_done`, `fire_brief`, `skip_brief`, `request_brief`, `requested_briefs`, `queue_requested_brief`, `close_brief_request`, `Job::brief`); `DbStatus` (every statement's error class), `health_check` (fresh-connection `quick_check` + write probe), `queue_stats` | persistence, migrations, DB health |
-| `src/worker.rs` | job loop: one task per job (`InFlight`, up to `worker_concurrency`), attempt deadline, panic isolation, max age, transcribe, follow-up check (`Agent::follow_up`, deferral while waiting), run agent, retry with back-off, notify, audio retention, the spoken reply after a finished job (`Worker::speak`, outside the attempt deadline), due schedules (`fire_schedules`, `late_limit`; reminder jobs delivered in `process`, `late_note`), briefs (`fire_briefs`, `run_requested_briefs`, `next_brief_due`; a brief's `max_age` is its `max_late_secs`) | job lifecycle |
+| `src/db.rs` | SQLite schema (`MIGRATION_1`, `SCHEMA_VERSION`), queue (atomic claim, quarantine of unreadable jobs, requeue of orphaned `running` jobs, `defer`), confirmations, audit log, retention, follow-up links (`link_follow_up`, `Link`, `LinkRules`, `set_reply`), schedules (`MIGRATION_4`, `create_schedule`, `cancel_schedule`, `due_schedules`, `fire_schedule`, `drop_schedule`, `Job::schedule`, `next_due` with schedules), briefs (`MIGRATION_5`: `brief_runs`, `jobs.brief_run_id`; `brief_done`, `fire_brief`, `skip_brief`, `request_brief`, `requested_briefs`, `queue_requested_brief`, `close_brief_request`, `Job::brief`), keyword routing (`MIGRATION_6`: `jobs.profile_keyword`; `route_by_keyword`, `Job::keyword`); `DbStatus` (every statement's error class), `health_check` (fresh-connection `quick_check` + write probe), `queue_stats` | persistence, migrations, DB health |
+| `src/worker.rs` | job loop: one task per job (`InFlight`, up to `worker_concurrency`), attempt deadline, panic isolation, max age, transcribe, keyword routing (`Worker::route_by_keyword`, `max_age_before_routing`, `keyword_note`), follow-up check (`Agent::follow_up`, deferral while waiting), run agent, retry with back-off, notify, audio retention, the spoken reply after a finished job (`Worker::speak`, outside the attempt deadline), due schedules (`fire_schedules`, `late_limit`; reminder jobs delivered in `process`, `late_note`), briefs (`fire_briefs`, `run_requested_briefs`, `next_brief_due`; a brief's `max_age` is its `max_late_secs`) | job lifecycle |
 | `src/stt.rs` | whisper-server client and fallback chain | transcription |
+| `src/keywords.rs` | choosing the profile by a spoken keyword: `route` (longest keyword, then config order; only profiles that `listens_on` the gesture), `sentences` (normalised words per sentence, code markers out), `said`, `phrase` | keyword matching |
 | `src/audio.rs` | M4A (AAC-LC) to 16 kHz mono WAV in pure Rust (symphonia + hound); `Budget` (deadline and duration checked in the decode loop) and `Decoder` (size cap, semaphore, timeout; `with_fn` for tests) | audio decoding |
 | `src/agent.rs` | provider-neutral agent loop, `AgentState`, tool discovery, planning (`plan_call`), confirmations, tool execution, the capture guarantee (`guarantee`, `run_fallback`), follow-ups (`follow_up`, `open_window`, `follow_up_text`, `asks_question`, `starts_with_phrase`), the built-in schedule tools (`offers_schedule`, `builtin`, `with_schedule_note`, `scheduled_text`), briefs (`brief_of`, the read-only filter in `start`, `BRIEF_REFUSAL` in `handle_tool_turn`, `brief_text`) | agent behaviour |
 | `src/capture.rs` | the capture guarantee's pieces: `Requirement` (a profile's compiled `require`: tool glob, result globs over text and structured content, `check`), `Fallback`, `title`, `fill` (`{{title}}`, `{{transcript}}`, `{{result:/pointer}}`), `CaptureLog` (persisted in `AgentState::capture`) | capture success criteria, fallback |
@@ -61,7 +64,7 @@ outages and pending confirmations resume where they stopped.
 | `src/llm/chat.rs` | OpenAI-style adapter with a `Dialect` per provider (OpenAI, Mistral, OpenRouter, Ollama native) | other providers' shapes |
 | `src/llm/transport.rs` | shared JSON POST with retries, quota detection, error formatting | retry rules |
 | `src/eval/mod.rs` | `ringmaster eval`: `Options`, `ModelSpec` (`provider:model`, resolved like a profile), `Row` (one per request, `results.jsonl`), `Sink` (redacts every key), `run`, `offered_tools` (fixtures + distractors through `agent::prepare_tools`) | the eval CLI, results format |
-| `src/eval/fixtures.rs` | fixture formats and checks: `Matcher`/`MatchSet` (policy-rule syntax, matched by `Policies::first_match`), `Script` (scripted tool results, `{{/pointer}}` templates), agent/capture/judge suites | fixture formats |
+| `src/eval/fixtures.rs` | fixture formats and checks: `Matcher`/`MatchSet` (policy-rule syntax, matched by `Policies::first_match`), `Script` (scripted tool results, `{{/pointer}}` templates), agent/capture/judge suites, `profile_of` (keyword routing as in production; `AgentCase::profile` checked at load) | fixture formats |
 | `src/eval/suites.rs` | `Runner::converse` (production first message, adapters and error results, scripted tools), agent scoring (`score_call`, `turn_outcome`), `capture_outcome` (false success, junk cards), judge and classifier runs, cold/warm | scoring |
 | `src/eval/judge.rs` | re-exports `crate::judge` for the eval (no logic of its own) | |
 | `src/eval/stats.rs`, `src/eval/report.rs` | AUC, best cut-off and margin, percentiles, title overlap; `report.md` | report |
@@ -180,8 +183,8 @@ outages and pending confirmations resume where they stopped.
    `MIGRATION_3` (follow-ups: `jobs.replied_at_ms`, `follow_up_until_ms`,
    `conversation`, `follows`) or `MIGRATION_4` (the `schedules` table,
    `jobs.schedule_id`) or `MIGRATION_5` (`brief_runs`,
-   `jobs.brief_run_id`); each is one transaction including the
-   `user_version` bump.
+   `jobs.brief_run_id`) or `MIGRATION_6` (`jobs.profile_keyword`); each is
+   one transaction including the `user_version` bump.
 8. **Webhook verification and dedupe** (`src/webhook.rs`, `src/signature.rs`):
    - Version header must be `1`; the HMAC covers
      `v1\n{timestamp}\n{delivery_id}\n{trigger}\n{1|0}\n` + raw body, is
@@ -438,6 +441,8 @@ outages and pending confirmations resume where they stopped.
       messages, invariant 3), saves it, and runs under the head's profile.
       `CodeAuth` is the follow-up's own. A job linked before it saved its
       state links to the same head again.
+    - A job a keyword switched (`Job::keyword`, invariant 19) only links to
+      its own profile's replies, whatever `same_profile_only` says.
     - Profiles with `require` are never continued and never continue.
       `AgentState::follow_ups` is `serde(default)` and skipped when 0;
       columns come from `MIGRATION_3`. Tests: the follow-up tests at the end
@@ -554,6 +559,44 @@ outages and pending confirmations resume where they stopped.
     - Tests: the brief tests at the end of `tests/pipeline.rs` (a fake
       "info" MCP server with `readOnlyHint` annotations), `src/brief.rs`,
       the brief tests in `src/db.rs`, `may_allow` in `src/policy.rs`.
+
+19. **A keyword never widens what a gesture can do** (`src/keywords.rs`,
+    `Worker::route_by_keyword`, `Config::validate_keywords`).
+    - The webhook still picks the profile from the gesture (and refuses an
+      unmapped one) before anything is transcribed; `deliveries.profile`
+      stays the gesture's. In the worker, after transcription and code
+      stripping, a job with no `AgentState`, not made from a schedule or a
+      brief, is matched against the keywords of the profiles that list its
+      gesture in `keyword_gestures` (or have it as a trigger: those keywords
+      can only keep it). Empty `keyword_gestures` (the default) means a
+      profile's keywords switch nothing. Never add a path where a keyword
+      reaches a profile on a gesture it does not list.
+    - Matching: `authcode::normalise` words (lowercase, punctuation out,
+      number words as digits), whole-word runs inside one sentence
+      (`.!?;:` and code markers break), longest keyword in words, then
+      config file order (`Config::profile_order`, from the TOML spans,
+      since `profiles` is a `BTreeMap`), then keyword order. The transcript
+      itself is never changed.
+    - A switch is saved by `Db::route_by_keyword` (`jobs.profile`,
+      `jobs.profile_keyword`, only while `agent_state IS NULL`) before the
+      follow-up check, audited `profile_keyword`, counted
+      `ringmaster_keyword_routes_total{profile}`, and the job is the
+      routed one from then on: `Worker::attempt` passes a mutable copy to
+      `process`, so retries and failures go by the new profile, and
+      `Worker::fail` reloads the row, so the capture guarantee's "not
+      saved" (invariant 14) and a panic's failure use it too. Notifications
+      end with `keyword_note` ("(Ran as capture: you said "make a note".)").
+    - Max age: before routing the widest max age a keyword could reach
+      (`max_age_before_routing`), after it the routed profile's.
+    - Config validation refuses empty or duplicate keywords (across
+      profiles, after normalisation), keywords equal to an
+      `auth_codes.triggers` or `new_request_phrases` phrase, and
+      `keyword_gestures` that no profile triggers on or that are
+      `test-event`, `schedule` or `brief:*`. `AgentCase::profile` keeps the
+      eval honest: a case a keyword switches must say so.
+    - Tests: `src/keywords.rs`, the keyword tests at the end of
+      `tests/pipeline.rs`, `keyword_cases_run_as_the_profile_their_keyword_chooses`
+      in `tests/eval.rs`.
 
 Other behaviour to keep: `GET /confirm/*` never changes state; confirmation
 tokens are 256-bit, stored hashed (`hash_token`), single use, and expire after

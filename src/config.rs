@@ -90,6 +90,11 @@ pub struct Config {
     /// The usable `[[briefs]]`, checked and compiled by `prune_briefs`.
     #[serde(skip)]
     pub valid_briefs: Vec<crate::brief::Brief>,
+    /// Profile names in the order the config file defines them (`profiles`
+    /// is sorted by name); the tie-break between keywords of the same
+    /// length (`Config::profiles_in_order`).
+    #[serde(skip)]
+    pub profile_order: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1322,6 +1327,16 @@ pub struct AuthCodeConfig {
 pub struct ProfileConfig {
     /// `X-Index-Trigger` values that select this profile.
     pub triggers: Vec<String>,
+    /// Words or phrases that switch a recording to this profile when said
+    /// anywhere in the transcript (`src/keywords.rs`), on the gestures in
+    /// `keyword_gestures` only.
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    /// The gestures (`X-Index-Trigger` values) on which `keywords` may
+    /// switch a recording to this profile. Empty (the default): the
+    /// keywords never switch anything.
+    #[serde(default)]
+    pub keyword_gestures: Vec<String>,
     /// Appended to the base system prompt.
     pub system_prompt: String,
     /// Globs over `<server>/<tool>` the profile may use. Empty = no tools.
@@ -1568,6 +1583,7 @@ impl Secrets {
 impl Config {
     pub fn from_toml(text: &str) -> Result<Self> {
         let mut cfg: Config = toml::from_str(text).context("parsing config")?;
+        cfg.profile_order = profile_order(text);
         cfg.prune_mcp_servers();
         cfg.validate()?;
         cfg.check_speech_server();
@@ -1586,6 +1602,22 @@ impl Config {
             .base_system_prompt
             .as_deref()
             .unwrap_or(DEFAULT_BASE_PROMPT)
+    }
+
+    /// The profiles in the order the config file defines them (by name
+    /// for any it does not list, e.g. a `Config` built in code).
+    pub fn profiles_in_order(&self) -> Vec<(&str, &ProfileConfig)> {
+        in_order(&self.profiles, &self.profile_order)
+    }
+
+    /// The profile a keyword in `transcript` switches a recording made
+    /// with `gesture` to (`src/keywords.rs`), if any.
+    pub fn keyword_route(
+        &self,
+        gesture: &str,
+        transcript: &str,
+    ) -> Option<crate::keywords::Route<'_>> {
+        crate::keywords::route(self.profiles_in_order(), gesture, transcript)
     }
 
     /// The profile name selected by an `X-Index-Trigger` value.
@@ -1731,6 +1763,8 @@ impl Config {
         let j = &self.approval.judge;
         let as_profile = ProfileConfig {
             triggers: Vec::new(),
+            keywords: Vec::new(),
+            keyword_gestures: Vec::new(),
             system_prompt: String::new(),
             tools: Vec::new(),
             provider: j.provider,
@@ -2068,6 +2102,7 @@ impl Config {
                     .with_context(|| format!("profiles.{name}.require"))?;
             }
         }
+        self.validate_keywords()?;
         check_effort(&self.claude.effort)?;
         self.validate_llm()?;
         self.validate_approval()?;
@@ -2079,6 +2114,66 @@ impl Config {
         }
         if let Some(u) = &self.server.public_base_url {
             url::Url::parse(u).context("server.public_base_url")?;
+        }
+        Ok(())
+    }
+
+    /// Profile keywords (`keywords`, `keyword_gestures`): each a phrase,
+    /// none said twice (across profiles too), none that is an
+    /// authorisation-code trigger or a new-request phrase (those mean
+    /// something else), and gestures that reach the worker at all.
+    fn validate_keywords(&self) -> Result<()> {
+        let mut seen: std::collections::HashMap<Vec<String>, &str> =
+            std::collections::HashMap::new();
+        let reserved: Vec<(Vec<String>, &str)> = self
+            .auth_codes
+            .triggers
+            .iter()
+            .map(|t| {
+                (
+                    crate::authcode::normalise(t),
+                    "an auth_codes.triggers phrase",
+                )
+            })
+            .chain(self.agent.follow_up.new_request_phrases.iter().map(|p| {
+                (
+                    crate::authcode::normalise(p),
+                    "an agent.follow_up.new_request_phrases phrase",
+                )
+            }))
+            .filter(|(t, _)| !t.is_empty())
+            .collect();
+        for (name, p) in &self.profiles {
+            for k in &p.keywords {
+                let words = crate::keywords::phrase(k);
+                if words.is_empty() {
+                    bail!("profiles.{name}.keywords must not hold empty phrases");
+                }
+                if let Some((_, what)) = reserved.iter().find(|(t, _)| *t == words) {
+                    bail!("profiles.{name}.keywords: {k:?} is {what}; choose another keyword");
+                }
+                if let Some(other) = seen.insert(words, name.as_str()) {
+                    if other == name {
+                        bail!("profiles.{name}.keywords lists {k:?} twice");
+                    }
+                    bail!("keyword {k:?} is used by profiles {other:?} and {name:?}");
+                }
+            }
+            for g in &p.keyword_gestures {
+                if g.trim().is_empty() {
+                    bail!("profiles.{name}.keyword_gestures must not hold empty gestures");
+                }
+                if g == "test-event" || g == "schedule" || g.starts_with("brief:") {
+                    bail!(
+                        "profiles.{name}.keyword_gestures: {g:?} is not a recording gesture (test events, schedules and briefs are never routed by keyword)"
+                    );
+                }
+                if self.profile_for_trigger(g).is_none() {
+                    bail!(
+                        "profiles.{name}.keyword_gestures: no profile has the trigger {g:?}, so recordings made with it are refused before they are transcribed"
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -2175,6 +2270,57 @@ impl Config {
     }
 }
 
+/// Profile names in the order `text` defines them (by where each
+/// `[profiles.<name>]` table first appears). Empty if it does not parse;
+/// `from_toml` has parsed it already.
+fn profile_order(text: &str) -> Vec<String> {
+    #[derive(Deserialize)]
+    struct Spans {
+        #[serde(default)]
+        profiles: BTreeMap<String, toml::Spanned<serde::de::IgnoredAny>>,
+    }
+    let Ok(spans) = toml::from_str::<Spans>(text) else {
+        return Vec::new();
+    };
+    let mut order: Vec<(usize, String)> = spans
+        .profiles
+        .into_iter()
+        .map(|(name, s)| (s.span().start, name))
+        .collect();
+    order.sort();
+    order.into_iter().map(|(_, name)| name).collect()
+}
+
+/// `profiles` in `order`, then any `order` does not name, by name.
+pub fn in_order<'a>(
+    profiles: &'a BTreeMap<String, ProfileConfig>,
+    order: &[String],
+) -> Vec<(&'a str, &'a ProfileConfig)> {
+    let mut out: Vec<(&str, &ProfileConfig)> = order
+        .iter()
+        .filter_map(|n| profiles.get_key_value(n))
+        .map(|(n, p)| (n.as_str(), p))
+        .collect();
+    for (n, p) in profiles {
+        if !order.contains(n) {
+            out.push((n.as_str(), p));
+        }
+    }
+    out
+}
+
+/// Parse a file of `[profiles.*]` tables (the eval's `profiles.toml`)
+/// keeping the order they are written in.
+pub fn profiles_from_toml(text: &str) -> Result<(BTreeMap<String, ProfileConfig>, Vec<String>)> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct File {
+        profiles: BTreeMap<String, ProfileConfig>,
+    }
+    let f: File = toml::from_str(text)?;
+    Ok((f.profiles, profile_order(text)))
+}
+
 fn check_effort(e: &str) -> Result<()> {
     match e {
         "low" | "medium" | "high" | "xhigh" | "max" => Ok(()),
@@ -2185,6 +2331,25 @@ fn check_effort(e: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn example_keywords_parse_once_uncommented() {
+        let text = include_str!("../config.example.toml")
+            .replace("# keywords = ", "keywords = ")
+            .replace("# keyword_gestures = ", "keyword_gestures = ");
+        let cfg = Config::from_toml(&text).expect("example keywords are valid");
+        let route = cfg
+            .keyword_route(
+                "double-click-hold",
+                "Could you make a note that the boiler is due a service",
+            )
+            .unwrap();
+        assert_eq!((route.profile, route.keyword), ("capture", "make a note"));
+        assert!(
+            cfg.keyword_route("single-click-hold", "turn on the lights")
+                .is_none()
+        );
+    }
 
     #[test]
     fn example_config_parses() {

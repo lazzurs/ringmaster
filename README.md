@@ -45,7 +45,9 @@ Docker Compose.
    configured, the code is checked here and replaced by a marker before the
    transcript goes anywhere.
 3. **Agent**. The gesture (`X-Index-Trigger`) selects a **profile**: a system
-   prompt plus an allow-list of tools. Ringmaster is the MCP client: it lists
+   prompt plus an allow-list of tools. Optionally a [keyword](#keywords) said
+   anywhere in the recording ("make a note…") chooses another profile, on the
+   gestures you allow. Ringmaster is the MCP client: it lists
    the tools of the servers the profile can use, freezes them (sorted) into
    the job, and runs a manual tool loop against the profile's LLM, executing
    tool calls itself so the MCP servers never leave the private network.
@@ -410,6 +412,8 @@ Each can also be given as `<NAME>_FILE` pointing at a file.
 | `auth_codes.lockout_secs` | `900` | how long the lockout lasts (it survives restarts and raises an alert) |
 | `[auth_codes.codes.<name>]` `code_env` | | environment variable (or `<VAR>_FILE`) holding the code; never the code itself |
 | `[profiles.<name>]` `triggers`, `system_prompt`, `tools` | | gesture → prompt + tool allow-list (globs; `*/*` = all) |
+| `[profiles.<name>]` `keywords` | `[]` | words or phrases that choose this profile when said anywhere in the transcript (whole words; the longest wins, then the profile written first); see [Keywords](#keywords) |
+| `[profiles.<name>]` `keyword_gestures` | `[]` | the gestures on which `keywords` may switch a recording to this profile; empty: they switch nothing |
 | `[profiles.<name>]` `provider`, `model`, `effort`, `max_iterations`, `job_max_age_secs` | | per-profile overrides; a profile with a `provider` other than the default needs a `model` (here or in `[llm.<provider>]`) |
 | `[profiles.<name>]` `approval_mode` | `approval.mode` | `manual` `shadow` `classifier` `judge` for this profile |
 | `[profiles.<name>.require]` `tool` | none (no guarantee) | the job succeeds only if a call of this tool (glob over `server/tool`, as in `[[tool_policies]]`) met the criteria below; see [Capture reliability](#capture-reliability) |
@@ -562,6 +566,75 @@ type; a pointer the plan does not have fails the fallback. Profiles without
 `require` behave exactly as before, and so do jobs started before it was
 added.
 
+## Keywords
+
+The ring has two gestures, so the gesture alone can choose between two
+profiles. Saying what you want is more flexible: a profile can also be chosen
+by a keyword or phrase said anywhere in the recording, not only at the start
+("Could you make a note that the boiler is due a service").
+
+```toml
+[profiles.capture]
+triggers = ["single-click-hold"]
+keywords = ["make a note", "jot down", "note that", "add to my inbox"]
+keyword_gestures = ["double-click-hold"]   # gestures on which these keywords may switch to this profile
+```
+
+With this, "Please make a note that the boiler needs a service" on the
+command gesture runs as a capture, with the capture profile's prompt, tools,
+provider, approval mode, max age and capture guarantee.
+
+* **A keyword never widens what a gesture can do unless you say so.** It
+  switches a recording to its profile only on the gestures in that profile's
+  `keyword_gestures`, which is empty by default: keywords do nothing until
+  you list a gesture. A capture recording that says "turn on the heating"
+  stays a capture, even if the command profile has "turn on" as a keyword,
+  unless the command profile lists the capture gesture. On its own
+  `triggers` a profile's keywords count too, so they can keep a recording
+  where its gesture put it. A profile with `triggers = []` (one meant for
+  [briefs](#briefs)) is chosen by keyword only if you give it `keywords`
+  and `keyword_gestures`: a voice request then runs with all its `tools`, not
+  just the read-only ones a brief gets.
+* **Matching** is case-insensitive on whole words, after the transcript is
+  normalised: punctuation and spacing are dropped (straight and curly
+  apostrophes alike), whisper's capitalisation does not matter, and number
+  words count as digits ("one" = "1"). "note" does not match "notebook",
+  "notes" or "noted". A phrase never spans a sentence break (`.` `!` `?`
+  `;` `:`), so "I left a note. That was it" does not say "note that".
+* **Several keywords**: the longest (in words) wins, then the profile written
+  first in the config file, then the keyword listed first. The profile
+  chosen and the keyword are logged.
+* **Order**: authorisation codes are stripped first (a code's words, or the
+  `[authorisation code accepted]` marker, never match), then keywords are
+  matched, then [follow-ups](#follow-ups) are considered; without a keyword,
+  the gesture decides as before. A recording that a keyword switched to
+  another profile continues only a conversation of that profile (even with
+  `same_profile_only = false`), so a capture keyword said in a command's
+  follow-up window starts a new capture. Scheduled requests and briefs are
+  never routed by keyword: their text is not something you said.
+* **The keyword stays in the transcript** the model sees: it is part of what
+  you meant, and the capture's note keeps every word.
+* **Visible**: the job's `profile` column is the profile that ran (the
+  delivery keeps the gesture's), `jobs.profile_keyword` the keyword, the
+  audit log has a `profile_keyword` row (`from`, `profile`, `keyword`,
+  `gesture`), and the ntfy reply ends with `(Ran as capture: you said "make
+  a note".)`, so a wrong route is obvious. Switches are counted in
+  `ringmaster_keyword_routes_total{profile}`.
+* **Validation**: keywords must not be empty, must not be used twice (in one
+  profile or across profiles, after normalisation), and must not equal an
+  `auth_codes.triggers` phrase or a follow-up `new_request_phrases` phrase.
+  `keyword_gestures` must be gestures some profile has as a trigger (a
+  recording on any other gesture is refused before it is transcribed), and
+  never `test-event`, `schedule` or `brief:*`. `check-config` lists each
+  profile's keywords and their gestures.
+* **Misheard keywords**: whisper may hear "jot down" as "jog down". Add your
+  keywords to `stt.vocabulary` (it biases recognition towards them), and
+  prefer phrases of two or three words that you would not say by accident
+  over single words ("note" also matches "a note from school").
+* Before the transcript exists, a job is not dropped as too old while a
+  profile its keywords might reach would still run it; once routed, the
+  chosen profile's `job_max_age_secs` applies.
+
 ## Follow-ups
 
 Without follow-ups every recording starts a new conversation, so when the
@@ -616,6 +689,9 @@ new_request_phrases = ["new request", "start over", "new conversation"]
 * Captures (profiles with `require`) are never continued and never
   continue a conversation: each one saves its whole transcript as a new
   note.
+* A recording that a [keyword](#keywords) switched to another profile
+  continues only a conversation of that profile, whatever
+  `same_profile_only` says; otherwise it starts a new one.
 
 Profile prompts that ask "rather than guess" (as `config.example.toml`'s
 command profile does) work well with follow-ups. The window, continuations
@@ -1428,7 +1504,9 @@ and `ringmaster_follow_up_fallbacks_total{reason}` (recordings inside a
 window that ran as a new request: `new_request`, `awaiting_confirmation`,
 `previous_failed`, `unreadable`, `unusable`, `profile`, `limit`,
 `waited_too_long`, `error`). A follow-up waiting for its conversation is
-not counted in `ringmaster_jobs_total`. Spoken replies are counted in
+not counted in `ringmaster_jobs_total`. Recordings a [keyword](#keywords)
+switched to another profile are counted in
+`ringmaster_keyword_routes_total{profile}`. Spoken replies are counted in
 `ringmaster_spoken_replies_total{outcome}` (`spoken`, `skipped`, `failed`),
 schedules in `ringmaster_schedules_total{outcome}` (`created`,
 `cancelled`, `fired`, `late`, `dropped`), and briefs in
@@ -1539,7 +1617,9 @@ would have done, with `backend`),
 whether it asked a question), `follow_up` (on the follow-up's job: the job
 it `follows`, the `conversation`'s first job, `follow_ups` so far),
 `follow_up_fallback` (a recording inside a window that ran as a new
-request: the `previous` job and the `reason`),
+request: the `previous` job and the `reason`), `profile_keyword` (a
+[keyword](#keywords) switched the job's profile: `from`, `profile`,
+`keyword`, `gesture`),
 `reply_spoken` (a final reply and `[reply.speech]`: `outcome` `spoken` with
 the `chars` said and whether it was `shortened`, `skipped` with a `reason`
 (`late`, `quiet_hours`, `empty`, `away`) or `failed` with a `reason`
@@ -1560,7 +1640,9 @@ link follow-ups to their conversations. `schedules` holds every schedule
 `jobs.schedule_id` marks the jobs made from them. `brief_runs` holds one
 row per scheduled brief run and day (`queued`, `skipped`) and per manual
 run (`requested`, then `queued`, `refused`, `expired` or `withdrawn`);
-`jobs.brief_run_id` marks the brief jobs.
+`jobs.brief_run_id` marks the brief jobs. `jobs.profile` is the profile
+that ran (after a keyword or a follow-up), `deliveries.profile` the
+gesture's, and `jobs.profile_keyword` the keyword that switched it.
 
 The image has no shell; copy the database out to query it:
 

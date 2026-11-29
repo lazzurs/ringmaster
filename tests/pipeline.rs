@@ -7256,3 +7256,283 @@ async fn a_brief_is_spoken_when_its_profile_is_listed_for_speech() {
         vec![PRESENCE.to_string(), spoke("Good morning. Sunny.")]
     );
 }
+
+// ------------------------------------------------------- keyword routing
+
+/// The test config with `capture` keywords that may act on the command
+/// gesture, and `command` (keywords and gestures) as given.
+fn keyword_config(base: &str, command: &str) -> String {
+    let capture = "[profiles.capture]\ntriggers = [\"single-click-hold\"]\n";
+    assert!(base.contains(capture));
+    assert!(base.contains("system_prompt = \"Command mode.\"\n"));
+    base.replace(
+        capture,
+        &format!(
+            "{capture}keywords = [\"make a note\", \"jot down\", \"note\"]\n\
+             keyword_gestures = [\"double-click-hold\"]\n"
+        ),
+    )
+    .replace(
+        "system_prompt = \"Command mode.\"\n",
+        &format!("system_prompt = \"Command mode.\"\n{command}\n"),
+    )
+}
+
+fn system_of(h: &Harness, n: usize) -> String {
+    h.claude_seen.lock().unwrap()[n]["system"].to_string()
+}
+
+fn tool_names(h: &Harness, n: usize) -> Vec<String> {
+    h.claude_seen.lock().unwrap()[n]["tools"]
+        .as_array()
+        .map(|ts| {
+            ts.iter()
+                .filter_map(|t| t["name"].as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn delivery_profile(h: &Harness, id: i64) -> String {
+    rusqlite::Connection::open(&h.db_path)
+        .unwrap()
+        .query_row(
+            "SELECT d.profile FROM jobs j JOIN deliveries d ON d.delivery_id = j.delivery_id \
+             WHERE j.id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_keyword_on_the_command_gesture_runs_the_recording_as_a_capture() {
+    let deck = start_deck(false, free_port()).await;
+    let config = keyword_config(&capture_config("", REQUIRE), "");
+    let said = "Please make a note that the boiler needs a service";
+    let cfg = deck.config.clone();
+    let h = harness_config(
+        &config,
+        vec![
+            tool_use_turn(
+                "toolu_k1",
+                "nextcloud__deck_create_card",
+                json!({"stackId": 49, "title": "Boiler service", "description": said, "confirm": true}),
+            ),
+            final_turn("Added: Boiler service"),
+        ],
+        None,
+        move |home| vec![home, cfg],
+    )
+    .await;
+    queue_on(&h, "rec-kw-1", "double-click-hold", said).await;
+    tick(&h).await;
+
+    // The capture profile ran: its prompt, its tools only, its guarantee.
+    assert!(system_of(&h, 0).contains("Capture mode."));
+    assert!(!system_of(&h, 0).contains("Command mode."));
+    let tools = tool_names(&h, 0);
+    assert!(
+        !tools.is_empty() && tools.iter().all(|t| t.starts_with("nextcloud__")),
+        "{tools:?}"
+    );
+    assert_eq!(cards(&deck).len(), 1);
+    // The model sees the keyword: it is part of what was said.
+    let (text, _) = last_user_text(&h, 0);
+    assert!(text.contains(said), "{text}");
+
+    // The job record, the audit and the reply say which profile ran and why.
+    let job = h.db.get_job(1).await.unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Done);
+    assert_eq!(job.profile, "capture");
+    assert_eq!(job.keyword.as_deref(), Some("make a note"));
+    assert_eq!(job.trigger, "double-click-hold");
+    assert_eq!(delivery_profile(&h, 1), "command", "the gesture's profile");
+    let routed = &audit_of_job(&h, 1, "profile_keyword").await[0];
+    assert_eq!(
+        (
+            routed["from"].as_str(),
+            routed["profile"].as_str(),
+            routed["keyword"].as_str(),
+            routed["gesture"].as_str()
+        ),
+        (
+            Some("command"),
+            Some("capture"),
+            Some("make a note"),
+            Some("double-click-hold")
+        )
+    );
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(
+        notes[0].body,
+        "Added: Boiler service\n\n(Ran as capture: you said \"make a note\".)"
+    );
+}
+
+#[tokio::test]
+async fn a_keyword_routed_capture_keeps_the_capture_guarantee() {
+    let deck = start_deck(false, free_port()).await;
+    let config = keyword_config(&capture_config("", REQUIRE), "");
+    let said = format!("Jot down this: {NOTE}");
+    let cfg = deck.config.clone();
+    let h = harness_config(&config, plan_then_added(), None, move |home| {
+        vec![home, cfg]
+    })
+    .await;
+    queue_on(&h, "rec-kw-2", "double-click-hold", &said).await;
+    tick(&h).await;
+
+    // The claimed row said "command"; the failure goes by the capture
+    // profile: "not saved", with every word.
+    assert!(cards(&deck).is_empty());
+    let job = h.db.get_job(1).await.unwrap().unwrap();
+    assert_eq!(
+        (job.status, job.profile.as_str()),
+        (JobStatus::Failed, "capture")
+    );
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].title, "Ringmaster: not saved");
+    assert!(
+        notes[0].body.ends_with(&format!(
+            "You said: \"{said}\"\n\n(Ran as capture: you said \"jot down\".)"
+        )),
+        "{}",
+        notes[0].body
+    );
+}
+
+#[tokio::test]
+async fn words_containing_a_keyword_do_not_switch_the_profile() {
+    let h = harness_config(
+        &keyword_config(&config_agent("worker_concurrency = 1"), ""),
+        vec![final_turn("It is on the desk."), final_turn("Done.")],
+        None,
+        |home| vec![home],
+    )
+    .await;
+    queue_command(&h, "rec-kw-3", "Open my notebook").await;
+    tick(&h).await;
+    queue_command(&h, "rec-kw-4", "noted, thanks").await;
+    tick(&h).await;
+    for (id, n) in [(1, 0), (2, 1)] {
+        let job = h.db.get_job(id).await.unwrap().unwrap();
+        assert_eq!((job.profile.as_str(), job.keyword), ("command", None));
+        assert!(system_of(&h, n).contains("Command mode."));
+        assert!(audit_of_job(&h, id, "profile_keyword").await.is_empty());
+    }
+    let notes = h.notes.take();
+    assert_eq!(notes[0].body, "It is on the desk.", "no profile note");
+}
+
+#[tokio::test]
+async fn a_capture_recording_never_becomes_a_command_unless_configured() {
+    // The command profile's keywords list no capture gesture: "turn on"
+    // in a capture recording keeps it a capture, without Home Assistant
+    // tools beyond the capture profile's.
+    let h = harness_config(
+        &keyword_config(
+            &config_agent("worker_concurrency = 1"),
+            "keywords = [\"turn on\"]",
+        ),
+        vec![final_turn("Saved.")],
+        None,
+        |home| vec![home],
+    )
+    .await;
+    queue_on(
+        &h,
+        "rec-kw-5",
+        "single-click-hold",
+        "remember to turn on the porch light",
+    )
+    .await;
+    tick(&h).await;
+    let job = h.db.get_job(1).await.unwrap().unwrap();
+    assert_eq!((job.profile.as_str(), job.keyword), ("capture", None));
+    assert!(system_of(&h, 0).contains("Capture mode."));
+    assert_eq!(tool_names(&h, 0), ["home__set_light"]);
+    assert!(h.mcp_calls.lock().unwrap().is_empty());
+
+    // Listed in keyword_gestures, it does switch.
+    let h = harness_config(
+        &keyword_config(
+            &config_agent("worker_concurrency = 1"),
+            "keywords = [\"turn on\"]\nkeyword_gestures = [\"single-click-hold\"]",
+        ),
+        vec![final_turn("Porch light on.")],
+        None,
+        |home| vec![home],
+    )
+    .await;
+    queue_on(
+        &h,
+        "rec-kw-6",
+        "single-click-hold",
+        "remember to turn on the porch light",
+    )
+    .await;
+    tick(&h).await;
+    let job = h.db.get_job(1).await.unwrap().unwrap();
+    assert_eq!(
+        (job.profile.as_str(), job.keyword.as_deref()),
+        ("command", Some("turn on"))
+    );
+    assert!(system_of(&h, 0).contains("Command mode."));
+}
+
+#[tokio::test]
+async fn a_keyword_for_another_profile_starts_a_new_conversation() {
+    // Follow-ups on, and any profile may continue a conversation (without
+    // the keyword this recording would continue the command conversation,
+    // as the command profile): a capture keyword inside the window runs it
+    // as a new capture.
+    let config = keyword_config(
+        &follow_up_config("worker_concurrency = 1", "same_profile_only = false"),
+        "",
+    );
+    let h = harness_config(
+        &config,
+        vec![
+            final_turn("Which light, kitchen or hall?"),
+            final_turn("Saved."),
+        ],
+        None,
+        |home| vec![home],
+    )
+    .await;
+    queue_command(&h, "rec-kw-7", "turn on the light").await;
+    tick(&h).await;
+    queue_command(&h, "rec-kw-8", "make a note to buy bulbs").await;
+    tick(&h).await;
+    let job = h.db.get_job(2).await.unwrap().unwrap();
+    assert_eq!((job.profile.as_str(), job.follows), ("capture", None));
+    assert_eq!(last_user_text(&h, 1).1, 1, "a new conversation");
+    assert!(system_of(&h, 1).contains("Capture mode."));
+    assert!(audit_of_job(&h, 2, "follow_up").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_keyword_routed_job_goes_by_its_new_profiles_max_age() {
+    // The capture profile may run an hour late, the command profile not:
+    // a late recording that a keyword makes a capture still runs.
+    let config = keyword_config(&config_agent("job_max_age_secs = 60"), "").replace(
+        "tools = [\"home/set_light\"]\n",
+        "tools = [\"home/set_light\"]\njob_max_age_secs = 3600\n",
+    );
+    let h = harness_config(&config, vec![final_turn("Saved.")], None, |home| vec![home]).await;
+    queue_command(&h, "rec-kw-10", "make a note to buy bulbs").await;
+    queue_command(&h, "rec-kw-11", "turn on the light").await;
+    sql(
+        &h,
+        "UPDATE deliveries SET recorded_at_ms = (strftime('%s','now') - 600) * 1000",
+    );
+    tick(&h).await;
+    let (status, error) = job_row(&h, 1);
+    assert_eq!((status.as_str(), error), ("done", None));
+    let (status, error) = job_row(&h, 2);
+    assert_eq!(status, "failed");
+    assert!(error.unwrap().contains("too old"));
+}

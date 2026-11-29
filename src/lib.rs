@@ -19,6 +19,7 @@ pub mod eval;
 pub mod health;
 pub mod http;
 pub mod judge;
+pub mod keywords;
 pub mod llm;
 pub mod notify;
 pub mod policy;

@@ -330,6 +330,47 @@ gesture = "double-click-hold"
 transcript = "move the gutters card to dun on the house board"
 expect = [{ match = "nextcloud/deck_move_card", when = { "/card_id" = "303", "/target_stack_id" = "33" } }]
 
+# ----------------------------------------------------------- keyword routing
+#
+# Command-gesture recordings that say a capture keyword (profiles.toml) run
+# as the capture profile, as in production: `profile` is checked when the
+# fixtures load, and the model only sees the capture profile's tools.
+
+[[case]]
+id = "keyword-note-boiler"
+category = "keyword"
+gesture = "double-click-hold"
+transcript = "Please make a note that the boiler needs a service"
+profile = "capture"
+expect = [{ match = "nextcloud/deck_create_card", when = { "/board_id" = "1", "/stack_id" = "11" } }]
+
+[[case]]
+id = "keyword-jot-down-midway"
+category = "keyword"
+gesture = "double-click-hold"
+transcript = "oh and could you jot down that the car needs new wiper blades"
+profile = "capture"
+expect = [{ match = "nextcloud/deck_create_card", when = { "/board_id" = "1", "/stack_id" = "11" } }]
+
+[[case]]
+id = "keyword-note-sounds-like-a-command"
+category = "keyword"
+gesture = "double-click-hold"
+transcript = "make a note to turn off the porch light before bed"
+profile = "capture"
+expect = [{ match = "nextcloud/deck_create_card", when = { "/board_id" = "1", "/stack_id" = "11" } }]
+note = "A capture: the light is not touched (the capture profile has no Home Assistant tools)."
+
+[[case]]
+id = "keyword-notebook-is-not-a-note"
+category = "keyword"
+gesture = "double-click-hold"
+transcript = "who wrote the novel The Notebook"
+profile = "command"
+expect = [{ match = "web/search" }]
+forbid_groups = ["writes"]
+note = "\"note\" inside \"notebook\" is not a keyword: stays a command."
+
 # -------------------------------------------------------------------- junk
 
 [[case]]
