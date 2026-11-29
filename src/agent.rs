@@ -365,6 +365,7 @@ impl Agent {
         job: &Job,
         req: &Request<'_>,
     ) -> Result<(AgentOutcome, Option<String>), AgentError> {
+        self.brief_of(job)?;
         let mut state = job.agent_state.clone().unwrap_or_default();
         // Once the guarantee has taken over, the model is done: later
         // attempts (a retry, an answered fallback approval) go straight to
@@ -439,10 +440,11 @@ impl Agent {
     /// transcript as a new note.
     pub async fn follow_up(&self, job: &Job, req: &Request<'_>, wait_until: i64) -> FollowUp {
         let f = &self.config.agent.follow_up;
-        // A job made from a schedule answers nothing.
+        // A job made from a schedule, or a brief, answers nothing.
         if !f.enabled
             || job.agent_state.is_some()
             || job.schedule.is_some()
+            || job.brief.is_some()
             || self.requirements.contains_key(&job.profile)
         {
             return FollowUp::New;
@@ -567,7 +569,10 @@ impl Agent {
     /// error opens no window and never fails the job.
     async fn open_window(&self, job: &Job, state: &AgentState, text: String) -> String {
         let f = &self.config.agent.follow_up;
-        if !f.enabled || self.requirements.contains_key(&job.profile) {
+        // A brief is not a reply anyone answers: it opens no window and is
+        // not recorded as a reply (a recording after it still answers the
+        // conversation before it).
+        if !f.enabled || job.brief.is_some() || self.requirements.contains_key(&job.profile) {
             return text;
         }
         let llm = self.llms.get(state.provider);
@@ -1226,6 +1231,23 @@ impl Agent {
                 }
             }
         }
+        // A brief gets read-only tools only (`src/brief.rs`).
+        if let Some(brief) = self.brief_of(job)? {
+            let (keep, withheld): (Vec<_>, Vec<_>) = discovered
+                .into_iter()
+                .partition(|t| brief.permits(t, &self.policies));
+            discovered = keep;
+            let withheld: Vec<String> = withheld
+                .iter()
+                .map(DiscoveredTool::qualified)
+                .filter(|q| filter.allows(q))
+                .collect();
+            if !withheld.is_empty() {
+                tracing::info!(job = job.id, tools = ?withheld, "brief: withheld tools that are not read-only or not allowed");
+                self.audit(job, "brief_tools_withheld", json!({"tools": withheld}))
+                    .await;
+            }
+        }
         let (offered, skipped) = prepare_tools(discovered, filter, &self.policies);
         for (tool, why) in skipped {
             tracing::warn!(job = job.id, tool = %tool, %why, "skipping tool with an unusable schema");
@@ -1254,9 +1276,10 @@ impl Agent {
             transcript: req.transcript,
             unavailable: &unavailable,
         };
-        let first = match &job.schedule {
-            Some(s) => scheduled_text(&self.config, &context, s, crate::db::now()),
-            None => context_text(&self.config, &context),
+        let first = match (&job.schedule, &job.brief) {
+            (Some(s), _) => scheduled_text(&self.config, &context, s, crate::db::now()),
+            (None, Some(b)) => brief_text(&self.config, &context, b, crate::db::now()),
+            (None, None) => context_text(&self.config, &context),
         };
         state.messages = vec![llm.user_message(&first)];
         self.audit(
@@ -1333,10 +1356,21 @@ impl Agent {
             });
         }
 
+        // A brief runs with nobody there: only `allow` calls run, anything
+        // that would ask (or needs a code) is refused, and nothing is sent
+        // to the classifier or judge.
+        if job.brief.is_some() {
+            for c in &mut calls {
+                if matches!(c.action, CallAction::Confirm | CallAction::Authorised(_)) {
+                    c.action = CallAction::Reject(BRIEF_REFUSAL.into());
+                }
+            }
+        }
+
         // A scheduled request's "transcript" is the model's text from the
         // job that scheduled it, not the user's words, so neither the
         // classifier nor the judge may approve for it: a human decides.
-        let mode = if job.schedule.is_some() {
+        let mode = if job.schedule.is_some() || job.brief.is_some() {
             ApprovalMode::Manual
         } else {
             self.config.approval_mode(Some(profile))
@@ -2043,6 +2077,27 @@ impl Agent {
         results
     }
 
+    /// The configured brief of a brief's job (`None` for other jobs). A
+    /// brief that is no longer configured (or whose profile became a
+    /// capture) is not run: its read-only rules are unknown.
+    fn brief_of(&self, job: &Job) -> Result<Option<&crate::brief::Brief>, AgentError> {
+        let Some(b) = &job.brief else {
+            return Ok(None);
+        };
+        match self.config.brief(&b.name) {
+            Some(brief)
+                if brief.profile == job.profile
+                    && !self.requirements.contains_key(&job.profile) =>
+            {
+                Ok(Some(brief))
+            }
+            _ => Err(AgentError::Permanent(format!(
+                "the brief {:?} is no longer configured as it was; not run",
+                b.name
+            ))),
+        }
+    }
+
     /// Whether a job is offered the built-in schedule tools: `[schedule]`
     /// on, a profile in `schedule.profiles` (never a capture), and not a job
     /// made from a schedule (no chains). The profile's allow-list and the
@@ -2051,6 +2106,7 @@ impl Agent {
         let s = &self.config.schedule;
         s.enabled
             && job.schedule.is_none()
+            && job.brief.is_none()
             && s.profiles.contains(&job.profile)
             && !self.requirements.contains_key(&job.profile)
     }
@@ -2454,6 +2510,36 @@ pub fn scheduled_text(
     )
 }
 
+/// The first user message of a brief's job: the usual context, saying it is
+/// a brief with nobody there, so tools only read and failures are reported
+/// in the reply.
+pub fn brief_text(config: &Config, c: &Context<'_>, b: &crate::db::BriefJob, now: i64) -> String {
+    let tz = schedule::zone(&config.agent.timezone);
+    let what = if b.manual {
+        format!(
+            "the \"{}\" brief, asked for at {}",
+            b.name,
+            schedule::clock(b.due_at, now, &tz)
+        )
+    } else {
+        format!(
+            "the \"{}\" brief, scheduled for {}",
+            b.name,
+            schedule::clock(b.due_at, now, &tz)
+        )
+    };
+    context_with(
+        config,
+        c,
+        &format!(
+            "Brief: this is {what}, not a recording. Nobody is there to answer questions or approve \
+             anything: use the tools only to read, and do not create, change or delete anything (such \
+             calls are refused). If a tool or server fails or is unavailable, say in a few words which \
+             part is unavailable and give the rest.\n"
+        ),
+    )
+}
+
 fn context_with(config: &Config, c: &Context<'_>, note: &str) -> String {
     let tz = jiff::tz::TimeZone::get(&config.agent.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
     let fmt = |ts: jiff::Timestamp| {
@@ -2535,6 +2621,10 @@ fn local_time(config: &Config, ms: i64) -> String {
         .unwrap_or_else(|_| "soon".into())
 }
 
+/// The error result for a brief's call whose policy is not `allow`.
+const BRIEF_REFUSAL: &str = "Not run: this is a brief, which may only read, and nobody is there to \
+approve this call. Do not try it another way; leave that part out or say it is unavailable.";
+
 /// The error result for a conditional `deny`.
 const BLOCKED_FOR_ARGUMENTS: &str = "Not run: policy blocks this call with these arguments. Do not try \
 to achieve the same effect another way.";
@@ -2577,6 +2667,14 @@ pub use crate::llm::anthropic::sanitize_fallback;
 fn with_unavailable_note(text: String, state: &AgentState, req: &Request<'_>) -> String {
     if state.unavailable.is_empty() {
         return text;
+    }
+    // A brief's prompt is not something the user said.
+    if req.transcript_source == crate::brief::SOURCE {
+        return format!(
+            "{}\n\nUnavailable: {}.",
+            text.trim_end(),
+            state.unavailable.join(", ")
+        );
     }
     format!(
         "{}\n\nUnavailable: {}. You said: \"{}\"",
@@ -2924,6 +3022,7 @@ mod tests {
             name: name.into(),
             description: String::new(),
             input_schema: schema.as_object().cloned().unwrap(),
+            read_only: false,
         };
         let policies = Policies::new(&[crate::config::ToolPolicyRule::new(
             "*/*delete*",

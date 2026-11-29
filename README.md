@@ -70,6 +70,9 @@ Docker Compose.
    bread out", "turn off the kitchen lights in ten minutes": a reminder or a
    request is stored and delivered, or run as a new command, when it is due
    ([schedules](#do-it-later-schedules)).
+9. **Briefs** (optional). At a set time, a profile runs a fixed prompt with
+   read-only tools ("today's calendar, tasks due, the weather"), no recording
+   needed, and the reply arrives on ntfy (and the speaker) ([briefs](#briefs)).
 
 Jobs are durable: a restart, a sleeping Mac, an API outage or a pending
 confirmation all resume from the last saved step.
@@ -376,6 +379,12 @@ Each can also be given as `<NAME>_FILE` pointing at a file.
 | `schedule.max_ahead_days` | `30` | how far ahead a schedule may be (1-366) |
 | `schedule.profiles` | `["command"]` | profiles whose jobs get the tools; their `tools` must allow `ringmaster/*` (as `*/*` does); never a profile with `require` |
 | `schedule.max_late_secs` | `3600` | a schedule missed by more than this (Ringmaster was down) is dropped and you are told; a request also past its profile's `job_max_age_secs` (at least 60) |
+| `[[briefs]]` `name` | | lowercase letters, digits, `-`, `_` (1-40); for `ringmaster brief run <name>` and the job's trigger `brief:<name>` ([briefs](#briefs)) |
+| `[[briefs]]` `schedule`, `days` | | local time (`agent.timezone`), e.g. `"07:30"`; weekdays `mon` ... `sun` (or full names); `days` left out: every day |
+| `[[briefs]]` `profile`, `prompt` | | the profile it runs as (no `require`; `triggers = []` keeps it off the ring) and the fixed request (up to 4000 characters) |
+| `[[briefs]]` `read_tools` | `[]` | globs over `server/tool` the brief may use although their server does not mark them read-only (MCP `readOnlyHint`); list only tools that never change anything. Each must also be in the profile's `tools` and have an `allow` rule |
+| `[[briefs]]` `max_late_secs` | `3600` | a run missed by more than this is skipped, not sent late; its job is also not started or retried later than this after its time (60-86400) |
+| `[[briefs]]` `enabled` | `true` | `false`: no schedule; `ringmaster brief run` still works |
 | `retention.audio_days` | `30` | delete recordings after this (0 keeps them) |
 | `alerts.enabled` | `true` | send operational alerts (they are always logged and on `/healthz`, `/metrics`) |
 | `alerts.ntfy_topic` | `notify.ntfy.topic` | separate ntfy topic for alerts (same server and token) |
@@ -793,6 +802,95 @@ back on.
 Schedules are audited (`schedule_fired` on the new job, `schedule_dropped`
 on the job that scheduled it, and the `tool_call` rows) and counted
 (`ringmaster_schedules_total{outcome}`).
+
+## Briefs
+
+A summary you did not have to ask for: at a set time a profile runs a
+fixed prompt, with no recording, and the reply arrives on ntfy as
+"Ringmaster brief: <name>".
+
+```toml
+[[briefs]]
+name = "morning"
+schedule = "07:30"                          # agent.timezone
+days = ["mon", "tue", "wed", "thu", "fri"]  # left out: every day
+profile = "brief"
+prompt = "Morning brief: today's calendar, tasks due today or overdue, the weather, and the alarm state. Five short lines."
+read_tools = ["nextcloud/*calendar*_list*", "nextcloud/*task*_list*", "homeassistant/*GetLiveContext"]
+
+[profiles.brief]
+triggers = []                               # not selectable from the ring
+tools = ["nextcloud/*calendar*_list*", "nextcloud/*task*_list*", "homeassistant/*GetLiveContext"]
+system_prompt = "Brief mode. Short plain lines; say which part is unavailable, if any."
+```
+
+**Read-only, always.** A brief runs from text in the config with nobody
+there, so it must never change anything and can never ask:
+
+* It is offered only tools that are in the profile's `tools`, are
+  read-only, and whose `[[tool_policies]]` can be `allow`. Read-only means
+  the server marks the tool so (MCP `readOnlyHint`), or the brief lists it
+  in `read_tools`. `allow` alone is not enough: plenty of `allow` tools
+  write (creating a card, switching a light), so a brief does not get them
+  even when its profile could. Tools left out are audited
+  (`brief_tools_withheld`).
+* Every call is checked again with its arguments. Anything whose policy is
+  not `allow` (`confirm`, `ask`, `code`, a conditional `deny`) is refused
+  with an error the model relays; it is never sent to ntfy for Approve/Deny,
+  and the classifier and judge are not used. A brief carries no spoken code.
+* Ringmaster's own `ringmaster/*` tools are never offered (a brief schedules
+  nothing), even if the profile is in `schedule.profiles`.
+* A brief's reply opens no [follow-up](#follow-ups) window and is not a
+  reply a recording can answer.
+* `readOnlyHint` is the server's claim. If you do not trust a server's
+  annotations, keep its tools out of the brief profile's `tools` and list
+  the ones it may use in `read_tools`.
+
+At start-up a bad `[[briefs]]` entry (unknown profile or a capture, a bad
+time or day, an empty prompt, a `read_tools` entry naming a tool outside
+the profile's `tools` or one with no `allow` rule) is a warning and that
+brief is off; `check-config` fails on it and lists the good ones.
+
+**When it runs.** Nothing waits on a timer: on every pass the worker loop
+(which wakes for the next brief) works out each brief's latest time in
+`agent.timezone`, and queues its job like any other, so it gets the usual
+retries, deadlines and alerts. A time the clocks skip in spring runs once,
+an hour later by the clock; one that happens twice in autumn runs at the
+first. Each brief runs at most once per local day, also across restarts
+(the `brief_runs` table). A run missed by more than `max_late_secs` (one
+hour by default: Ringmaster was down) is skipped and audited
+(`brief_skipped`), not sent late, and a brief's job is not started or
+retried later than that after its time either. So after downtime you get no
+burst of old briefs, and with `days` as above no brief at the weekend.
+
+**What it says.** The model gets the prompt as the request, told that it
+is a brief with nobody there. A server that is down leaves its part out:
+the model is told which servers are unavailable, and the reply ends with
+`Unavailable: <servers>.`. A tool that fails goes back to the model as an
+error, so it can say "Calendar unavailable" and give the rest. The brief
+is spoken by the [spoken replies](#spoken-replies) rules when its profile
+is in `reply.speech.profiles` (presence, quiet hours, `max_delay_secs` from
+its time).
+
+**Try one now.** Where the service runs:
+
+```sh
+docker compose exec ringmaster ringmaster brief run morning
+```
+
+This asks the running service, through its database in `server.data_dir`
+(no network, no new endpoint: whoever can run it can already read the
+service's data), for a run now. It waits up to `--wait-secs` (45) for the
+service's loop to queue it, prints the job id, and the reply arrives on
+ntfy. If the service does not pick it up in time, the request is withdrawn.
+A brief the running service does not know (another config) is refused
+(`brief_refused`). A manual run works for a brief with `enabled = false` and
+does not count as the day's scheduled run.
+
+Briefs are counted in `ringmaster_briefs_total{outcome}` (`queued`,
+`manual`, `skipped`, `refused`, `expired`). Skipping on a day off (an
+out-of-office in the calendar) is not built in; the prompt can ask the
+model to keep it to one line on such days.
 
 ## Cloudflare Tunnel and Access
 
@@ -1332,8 +1430,10 @@ window that ran as a new request: `new_request`, `awaiting_confirmation`,
 `waited_too_long`, `error`). A follow-up waiting for its conversation is
 not counted in `ringmaster_jobs_total`. Spoken replies are counted in
 `ringmaster_spoken_replies_total{outcome}` (`spoken`, `skipped`, `failed`),
-and schedules in `ringmaster_schedules_total{outcome}` (`created`,
-`cancelled`, `fired`, `late`, `dropped`).
+schedules in `ringmaster_schedules_total{outcome}` (`created`,
+`cancelled`, `fired`, `late`, `dropped`), and briefs in
+`ringmaster_briefs_total{outcome}` (`queued`, `manual`, `skipped`,
+`refused`, `expired`).
 
 Health gauges (refreshed by the watchdog and on every scrape):
 `ringmaster_db_healthy` (0/1), `ringmaster_db_errors_total{class}`,
@@ -1447,12 +1547,20 @@ the `chars` said and whether it was `shortened`, `skipped` with a `reason`
 profiles not in `reply.speech.profiles` get no row), `schedule_fired` (on
 a job made from a schedule: the `schedule`, its `kind`, `due_at`,
 `late_secs` and `source_job`), `schedule_dropped` (on the job that
-scheduled it: a schedule missed by more than its limit), `retry_scheduled`, `job_finished` / `job_failed`, and `job_quarantined` for
+scheduled it: a schedule missed by more than its limit), `brief_queued`
+(on a brief's job: the `brief`, its `day`, `due_at`, `late_secs`, `manual`),
+`brief_skipped` and `brief_refused` (no job: a brief missed by too much, a
+manual request the service would not run), `brief_tools_withheld` (tools
+the brief's profile has but that are not read-only or never `allow`),
+`retry_scheduled`, `job_finished` / `job_failed`, and `job_quarantined` for
 a queued job that could no longer be read. `jobs.follows`,
 `jobs.conversation`, `jobs.replied_at_ms` and `jobs.follow_up_until_ms`
 link follow-ups to their conversations. `schedules` holds every schedule
 (`pending`, `fired` with the `job_id` it became, `cancelled`, `dropped`);
-`jobs.schedule_id` marks the jobs made from them.
+`jobs.schedule_id` marks the jobs made from them. `brief_runs` holds one
+row per scheduled brief run and day (`queued`, `skipped`) and per manual
+run (`requested`, then `queued`, `refused`, `expired` or `withdrawn`);
+`jobs.brief_run_id` marks the brief jobs.
 
 The image has no shell; copy the database out to query it:
 
@@ -1488,6 +1596,10 @@ docker compose cp ringmaster:/data/ringmaster.db /tmp/ && sqlite3 /tmp/ringmaste
   spoken code. Keep request scheduling on `confirm` (the default) if your
   profiles read untrusted text such as web pages
   ([do it later](#do-it-later-schedules)).
+* A brief only reads: it gets read-only tools (server hint or
+  `read_tools`) with an `allow` policy, everything else is refused, and it
+  never asks for approval ([briefs](#briefs)). List in `read_tools` only
+  tools that cannot change anything.
 * A spoken reply is heard by anyone in the room. Keep the profiles whose
   replies might be private out of `reply.speech.profiles`, and use
   `when_entity` and `quiet_hours`; the full reply is always on ntfy.

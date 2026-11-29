@@ -125,6 +125,7 @@ impl Worker {
             self.health.beat_worker(now());
             self.housekeeping(&jobs).await;
             self.fire_schedules(now()).await;
+            self.fire_briefs(now()).await;
             self.start_due(&mut jobs, now(), &shutdown).await;
             self.record_depth().await;
             if last_retention.is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {
@@ -132,12 +133,18 @@ impl Worker {
                 last_retention = Some(std::time::Instant::now());
             }
             // With every slot busy, a finishing job is what wakes the loop.
-            let wait = match self.db.next_due(self.config.schedule.enabled).await {
+            let due: Option<i64> = self
+                .db
+                .next_due(self.config.schedule.enabled)
+                .await
+                .unwrap_or_default();
+            let due = due.into_iter().chain(self.next_brief_due(now())).min();
+            let wait = match due {
                 _ if jobs.len() >= self.config.agent.worker_concurrency => max_wait,
-                Ok(Some(due)) => Duration::from_secs(
+                Some(due) => Duration::from_secs(
                     (due - now()).clamp(1, WORKER_LOOP_MAX_WAIT_SECS as i64) as u64,
                 ),
-                _ => max_wait,
+                None => max_wait,
             };
             tokio::select! {
                 _ = self.wake.notified() => {}
@@ -323,6 +330,201 @@ impl Worker {
         }
     }
 
+    /// Queue the briefs (`[[briefs]]`) due at `now`, at most one scheduled
+    /// run per brief and local day (`Db::fire_brief`), skip the ones missed
+    /// by more than their `max_late_secs`, and turn manual requests
+    /// (`ringmaster brief run`) into jobs. The jobs then run like any other.
+    /// Nothing waits on a timer: the loop wakes for the next brief
+    /// (`next_brief_due`). A database error leaves a brief for the next
+    /// pass. `tick` does not call this (tests pass their own time).
+    pub async fn fire_briefs(&self, now: i64) {
+        let briefs = &self.config.valid_briefs;
+        if briefs.is_empty() {
+            return;
+        }
+        let tz = crate::schedule::zone(&self.config.agent.timezone);
+        let Ok(ts) = jiff::Timestamp::from_second(now) else {
+            return;
+        };
+        let zoned = ts.to_zoned_datetime(tz.clone());
+        for b in briefs.iter().filter(|b| b.enabled) {
+            let Some((date, due)) = b.last_due(&zoned) else {
+                continue;
+            };
+            let day = crate::brief::day_key(date);
+            match self.db.brief_done(&b.name, &day).await {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(e) => {
+                    tracing::error!(brief = %b.name, error = %e, "reading brief runs failed");
+                    continue;
+                }
+            }
+            let late = now - due;
+            if late > b.max_late_secs {
+                let note = format!(
+                    "missed by {} min (max_late_secs {})",
+                    late / 60,
+                    b.max_late_secs
+                );
+                match self.db.skip_brief(&b.name, &day, due, now, &note).await {
+                    Ok(true) => {
+                        tracing::info!(brief = %b.name, day, late_secs = late, "skipped a brief missed by too much");
+                        metrics::counter!("ringmaster_briefs_total", "outcome" => "skipped")
+                            .increment(1);
+                        self.audit_brief(
+                            None,
+                            "brief_skipped",
+                            json!({"brief": b.name, "day": day, "due_at": due, "late_secs": late, "limit_secs": b.max_late_secs}),
+                        )
+                        .await;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::error!(brief = %b.name, error = %e, "recording a skipped brief failed")
+                    }
+                }
+                continue;
+            }
+            let fired = self
+                .db
+                .fire_brief(crate::db::NewBriefJob {
+                    name: b.name.clone(),
+                    day: day.clone(),
+                    due_at: due,
+                    now,
+                    profile: b.profile.clone(),
+                    prompt: b.prompt.clone(),
+                })
+                .await;
+            match fired {
+                Ok(crate::db::BriefFired::Queued(job)) => {
+                    tracing::info!(brief = %b.name, job, day, late_secs = late, "brief due; queued its job");
+                    metrics::counter!("ringmaster_briefs_total", "outcome" => "queued")
+                        .increment(1);
+                    self.audit_brief(
+                        Some(job),
+                        "brief_queued",
+                        json!({"brief": b.name, "day": day, "due_at": due, "late_secs": late, "manual": false}),
+                    )
+                    .await;
+                }
+                Ok(crate::db::BriefFired::AlreadyDone) => {}
+                Err(e) => tracing::error!(brief = %b.name, error = %e, "queueing a brief failed"),
+            }
+        }
+        self.run_requested_briefs(now).await;
+    }
+
+    /// Manual runs asked for with `ringmaster brief run`: queued if this
+    /// service knows the brief, refused if not, expired if asked for longer
+    /// ago than its `max_late_secs`.
+    async fn run_requested_briefs(&self, now: i64) {
+        let requested = match self.db.requested_briefs(10).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "reading requested briefs failed");
+                return;
+            }
+        };
+        for r in requested {
+            let Some(b) = self.config.brief(&r.name) else {
+                self.refuse_brief(
+                    &r,
+                    "refused",
+                    "the running service has no usable brief of that name".into(),
+                    now,
+                )
+                .await;
+                continue;
+            };
+            if now - r.created_at > b.max_late_secs {
+                self.refuse_brief(
+                    &r,
+                    "expired",
+                    format!("asked for more than {} s ago", b.max_late_secs),
+                    now,
+                )
+                .await;
+                continue;
+            }
+            let queued = self
+                .db
+                .queue_requested_brief(
+                    r.id,
+                    crate::db::NewBriefJob {
+                        name: b.name.clone(),
+                        day: r.day.clone(),
+                        due_at: now,
+                        now,
+                        profile: b.profile.clone(),
+                        prompt: b.prompt.clone(),
+                    },
+                )
+                .await;
+            match queued {
+                Ok(Some(job)) => {
+                    tracing::info!(brief = %b.name, job, "brief asked for by hand; queued its job");
+                    metrics::counter!("ringmaster_briefs_total", "outcome" => "manual")
+                        .increment(1);
+                    self.audit_brief(
+                        Some(job),
+                        "brief_queued",
+                        json!({"brief": b.name, "day": r.day, "due_at": now, "late_secs": 0, "manual": true}),
+                    )
+                    .await;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::error!(brief = %b.name, error = %e, "queueing a requested brief failed")
+                }
+            }
+        }
+    }
+
+    /// End a manual brief request without running it, and say why.
+    async fn refuse_brief(
+        &self,
+        r: &crate::db::BriefRun,
+        status: &'static str,
+        note: String,
+        now: i64,
+    ) {
+        tracing::warn!(brief = %r.name, run = r.id, status, %note, "brief request not run");
+        metrics::counter!("ringmaster_briefs_total", "outcome" => status).increment(1);
+        match self.db.close_brief_request(r.id, status, &note, now).await {
+            Ok(_) => {
+                self.audit_brief(
+                    None,
+                    "brief_refused",
+                    json!({"brief": r.name, "run": r.id, "status": status, "reason": note}),
+                )
+                .await
+            }
+            Err(e) => tracing::error!(error = %e, "closing a brief request failed"),
+        }
+    }
+
+    /// The next time a brief is due, for the loop's wake-up.
+    fn next_brief_due(&self, now: i64) -> Option<i64> {
+        let tz = crate::schedule::zone(&self.config.agent.timezone);
+        let zoned = jiff::Timestamp::from_second(now)
+            .ok()?
+            .to_zoned_datetime(tz);
+        self.config
+            .valid_briefs
+            .iter()
+            .filter(|b| b.enabled)
+            .filter_map(|b| b.next_due(&zoned))
+            .min()
+    }
+
+    async fn audit_brief(&self, job: Option<i64>, kind: &str, detail: serde_json::Value) {
+        if let Err(e) = self.db.audit(job, None, kind, detail).await {
+            tracing::error!(error = %e, "audit write failed");
+        }
+    }
+
     /// How late a schedule may still be delivered: `schedule.max_late_secs`,
     /// and for a request also its profile's max age (it would not be
     /// started any later).
@@ -476,11 +678,19 @@ impl Worker {
     }
 
     fn max_age(&self, job: &Job) -> i64 {
-        self.config
+        let max_age = self
+            .config
             .profiles
             .get(&job.profile)
             .and_then(|p| p.job_max_age_secs)
-            .unwrap_or(self.config.agent.job_max_age_secs) as i64
+            .unwrap_or(self.config.agent.job_max_age_secs) as i64;
+        // A brief's job is started, and retried, until `max_late_secs` after
+        // its time (the limit it was queued under), not later: a stale
+        // morning brief is worth nothing.
+        match job.brief.as_ref().and_then(|b| self.config.brief(&b.name)) {
+            Some(b) => b.max_late_secs,
+            None => max_age,
+        }
     }
 
     fn resume_grace(&self) -> i64 {
@@ -975,14 +1185,15 @@ impl Worker {
             json!({"status": status.as_str(), "text": text}),
         )
         .await;
-        let title = match (&kind, job.schedule.as_ref().map(|s| s.kind)) {
-            (Kind::Error, _) => "Ringmaster: problem",
-            (_, Some(crate::schedule::Kind::Message)) => "Ringmaster: reminder",
-            (_, Some(crate::schedule::Kind::Request)) => "Ringmaster: scheduled",
-            _ => "Ringmaster",
+        let title = match (&kind, job.schedule.as_ref().map(|s| s.kind), &job.brief) {
+            (Kind::Error, ..) => "Ringmaster: problem".to_string(),
+            (_, Some(crate::schedule::Kind::Message), _) => "Ringmaster: reminder".into(),
+            (_, Some(crate::schedule::Kind::Request), _) => "Ringmaster: scheduled".into(),
+            (_, None, Some(b)) => format!("Ringmaster brief: {}", b.name),
+            _ => "Ringmaster".into(),
         };
         self.notify(Notification {
-            title: title.into(),
+            title,
             body: text.to_string(),
             kind,
         })

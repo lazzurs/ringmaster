@@ -21,6 +21,8 @@ POST /webhook (HMAC-signed multipart) -> SQLite job queue -> worker
   -> optionally the final reply spoken through Home Assistant TTS (`[reply.speech]`)
   -> optionally built-in `ringmaster/*` tools schedule reminders and requests;
      due schedules become jobs of the same queue (`[schedule]`)
+  -> optionally `[[briefs]]`: at a set time a profile runs a fixed prompt
+     with read-only tools; the worker loop queues it as an ordinary job
 ```
 
 Jobs are durable: the conversation is saved after every step, so restarts,
@@ -30,26 +32,27 @@ outages and pending confirmations resume where they stopped.
 
 | Path | What lives there | Change it for |
 |---|---|---|
-| `src/main.rs` | CLI: `serve`, `healthcheck`, `check-config`, `eval`; logging setup; the runtime (built by hand so `shutdown_timeout` drops stuck blocking threads) | new subcommands, `check-config` output |
+| `src/main.rs` | CLI: `serve`, `healthcheck`, `check-config`, `eval`, `brief run`; logging setup; the runtime (built by hand so `shutdown_timeout` drops stuck blocking threads) | new subcommands, `check-config` output |
 | `src/lib.rs` | `serve()`: wires config, secrets, DB (`open_db` retries and alerts instead of exiting), notifier and alert notifier, LLMs, MCP backend, worker, watchdog, HTTP; `run_service()`: runs them and shuts down within `server.shutdown_grace_secs` | start-up wiring, shutdown |
 | `src/health.rs` | `Health` (heartbeats, jobs in flight, failures, `BlockingTracker`, gauges, `/healthz` reasons, classifier/judge failure counts), `Condition`s, `AlertBook` (debounce, `alerts.json`), `Alerter`, `Watchdog` | alerts, health, gauges |
-| `src/config.rs` | TOML structs (`deny_unknown_fields`), defaults, validation, `Secrets::from_env`, `secret_from_env`, `mcp_headers`, provider resolution (`provider_settings`, `profile_llm`, `judge_llm`, `required_providers`), approval modes and backends (`ApprovalMode`, `ApprovalBackend`, `JudgeConfig`), `FollowUpConfig`, `SpeechConfig` (`[reply.speech]`, `is_entity_id`, `parse_quiet_hours`), `ScheduleConfig` (`[schedule]`; the reserved `[[mcp_servers]]` name) | any config key |
+| `src/config.rs` | TOML structs (`deny_unknown_fields`), defaults, validation, `Secrets::from_env`, `secret_from_env`, `mcp_headers`, provider resolution (`provider_settings`, `profile_llm`, `judge_llm`, `required_providers`), approval modes and backends (`ApprovalMode`, `ApprovalBackend`, `JudgeConfig`), `FollowUpConfig`, `SpeechConfig` (`[reply.speech]`, `is_entity_id`, `parse_quiet_hours`), `ScheduleConfig` (`[schedule]`; the reserved `[[mcp_servers]]` name), `BriefConfig` (`[[briefs]]`; `prune_briefs` keeps the good ones in `valid_briefs`, `Config::brief`) | any config key |
 | `src/http.rs` | axum router: webhook, `/confirm/*`, `/healthz` (in-memory health + bounded ping), `/metrics` (refreshes health gauges) | routes |
 | `src/webhook.rs` | webhook handler (bounded by `STORE_TIMEOUT`): version, signature, refuse while the DB is corrupt, dedupe, multipart, audio write (`io_permits`), delivery + job insert | webhook behaviour |
 | `src/signature.rs` | HMAC-SHA256 signing string and constant-time verify | signature format |
-| `src/db.rs` | SQLite schema (`MIGRATION_1`, `SCHEMA_VERSION`), queue (atomic claim, quarantine of unreadable jobs, requeue of orphaned `running` jobs, `defer`), confirmations, audit log, retention, follow-up links (`link_follow_up`, `Link`, `LinkRules`, `set_reply`), schedules (`MIGRATION_4`, `create_schedule`, `cancel_schedule`, `due_schedules`, `fire_schedule`, `drop_schedule`, `Job::schedule`, `next_due` with schedules); `DbStatus` (every statement's error class), `health_check` (fresh-connection `quick_check` + write probe), `queue_stats` | persistence, migrations, DB health |
-| `src/worker.rs` | job loop: one task per job (`InFlight`, up to `worker_concurrency`), attempt deadline, panic isolation, max age, transcribe, follow-up check (`Agent::follow_up`, deferral while waiting), run agent, retry with back-off, notify, audio retention, the spoken reply after a finished job (`Worker::speak`, outside the attempt deadline), due schedules (`fire_schedules`, `late_limit`; reminder jobs delivered in `process`, `late_note`) | job lifecycle |
+| `src/db.rs` | SQLite schema (`MIGRATION_1`, `SCHEMA_VERSION`), queue (atomic claim, quarantine of unreadable jobs, requeue of orphaned `running` jobs, `defer`), confirmations, audit log, retention, follow-up links (`link_follow_up`, `Link`, `LinkRules`, `set_reply`), schedules (`MIGRATION_4`, `create_schedule`, `cancel_schedule`, `due_schedules`, `fire_schedule`, `drop_schedule`, `Job::schedule`, `next_due` with schedules), briefs (`MIGRATION_5`: `brief_runs`, `jobs.brief_run_id`; `brief_done`, `fire_brief`, `skip_brief`, `request_brief`, `requested_briefs`, `queue_requested_brief`, `close_brief_request`, `Job::brief`); `DbStatus` (every statement's error class), `health_check` (fresh-connection `quick_check` + write probe), `queue_stats` | persistence, migrations, DB health |
+| `src/worker.rs` | job loop: one task per job (`InFlight`, up to `worker_concurrency`), attempt deadline, panic isolation, max age, transcribe, follow-up check (`Agent::follow_up`, deferral while waiting), run agent, retry with back-off, notify, audio retention, the spoken reply after a finished job (`Worker::speak`, outside the attempt deadline), due schedules (`fire_schedules`, `late_limit`; reminder jobs delivered in `process`, `late_note`), briefs (`fire_briefs`, `run_requested_briefs`, `next_brief_due`; a brief's `max_age` is its `max_late_secs`) | job lifecycle |
 | `src/stt.rs` | whisper-server client and fallback chain | transcription |
 | `src/audio.rs` | M4A (AAC-LC) to 16 kHz mono WAV in pure Rust (symphonia + hound); `Budget` (deadline and duration checked in the decode loop) and `Decoder` (size cap, semaphore, timeout; `with_fn` for tests) | audio decoding |
-| `src/agent.rs` | provider-neutral agent loop, `AgentState`, tool discovery, planning (`plan_call`), confirmations, tool execution, the capture guarantee (`guarantee`, `run_fallback`), follow-ups (`follow_up`, `open_window`, `follow_up_text`, `asks_question`, `starts_with_phrase`), the built-in schedule tools (`offers_schedule`, `builtin`, `with_schedule_note`, `scheduled_text`) | agent behaviour |
+| `src/agent.rs` | provider-neutral agent loop, `AgentState`, tool discovery, planning (`plan_call`), confirmations, tool execution, the capture guarantee (`guarantee`, `run_fallback`), follow-ups (`follow_up`, `open_window`, `follow_up_text`, `asks_question`, `starts_with_phrase`), the built-in schedule tools (`offers_schedule`, `builtin`, `with_schedule_note`, `scheduled_text`), briefs (`brief_of`, the read-only filter in `start`, `BRIEF_REFUSAL` in `handle_tool_turn`, `brief_text`) | agent behaviour |
 | `src/capture.rs` | the capture guarantee's pieces: `Requirement` (a profile's compiled `require`: tool glob, result globs over text and structured content, `check`), `Fallback`, `title`, `fill` (`{{title}}`, `{{transcript}}`, `{{result:/pointer}}`), `CaptureLog` (persisted in `AgentState::capture`) | capture success criteria, fallback |
-| `src/policy.rs` | `Policies` (allow/confirm/ask/deny/code; argument conditions `when`/`when_any`/`unless` as JSON pointer -> case-insensitive glob; `matched`, `always_denies`) and per-profile `ToolFilter` globs | tool policy rules |
+| `src/policy.rs` | `Policies` (allow/confirm/ask/deny/code; argument conditions `when`/`when_any`/`unless` as JSON pointer -> case-insensitive glob; `matched`, `always_denies`, `may_allow`) and per-profile `ToolFilter` globs | tool policy rules |
 | `src/authcode.rs` | spoken authorisation codes: `AuthCodes` (keyed HMAC tags, never plain codes; `scan` strips trigger + code into a marker, `scrub` strips code words), normalisation, `decide` (combine whisper and phone scans, lockout), `CodeAuth` ("code X until T") | code detection and redaction |
 | `src/classifier.rs` | Shieldstral approval classifier: `Classifier` (request body, bounded `classify`, health reporting), `document` (also the judge's), `score_from_response`, `Verdict` | automatic approval |
 | `src/judge.rs` | LLM approval judge: `JUDGE_SYSTEM_PROMPT`, `judge_message` (the fenced `document`), `ask` (the one judge request, used by production and the eval), `parse_judge_reply` (first JSON object), `Judge` (provider/model from `[approval.judge]`, bounded `judge`, pass rule, health reporting), `JudgeError` | judge prompt, judge approval |
 | `src/tools.rs` | `ToolBackend` trait (`housekeeping`), `McpBackend` (rmcp client; sessions closed when idle `MCP_SESSION_IDLE` or dead, bounded close), `ToolOutput` (text for the model, `structured` for checks), `to_defs` (sorted, sanitised names), `check_schema` | MCP integration |
 | `src/speech.rs` | spoken replies: `speak` (profile, delay and quiet-hours checks, then presence via `render_template` and `tts.speak` via `call_action`, all under `reply.speech.timeout_secs`), `prepare` (links and markdown out, `max_chars`), `resolve` (tool names with or without the LLM API prefix), `Spoken` outcomes | spoken replies |
 | `src/schedule.rs` | "do it later": the reserved server name `SERVER`, built-in tool definitions (`tools`), their default policies (`default_rules`), time parsing in `agent.timezone` (`due_time`, `parse_at`, `parse_in`), `describe`/`clock`, `clean_text` (code markers out), `Note` (persisted in `AgentState::scheduled`), `note_text` | schedules |
+| `src/brief.rs` | briefs: `Brief` (a checked `[[briefs]]` entry: `new`, `last_due`/`next_due` in `agent.timezone`, `permits` = read-only and `may_allow`), `trigger`, `day_key`, `SOURCE`, `request`/`request_on` (`ringmaster brief run` through the database) | briefs |
 | `src/confirm.rs` | `GET /confirm/{token}` page, `POST /confirm/{token}/{approve,deny}` | confirmation UX |
 | `src/notify.rs` | `Notifier` trait, ntfy client (`with_topic` for alerts), `Kind` (incl. `Alert`, `Recovered`), `LogNotifier` | notifications |
 | `src/claude.rs` | thin Anthropic Messages client (headers, usage metrics); legacy re-exports | Anthropic HTTP details |
@@ -176,7 +179,8 @@ outages and pending confirmations resume where they stopped.
    `jobs.code_auth`, `auth_code_failures`, `auth_code_lockouts`) or
    `MIGRATION_3` (follow-ups: `jobs.replied_at_ms`, `follow_up_until_ms`,
    `conversation`, `follows`) or `MIGRATION_4` (the `schedules` table,
-   `jobs.schedule_id`); each is one transaction including the
+   `jobs.schedule_id`) or `MIGRATION_5` (`brief_runs`,
+   `jobs.brief_run_id`); each is one transaction including the
    `user_version` bump.
 8. **Webhook verification and dedupe** (`src/webhook.rs`, `src/signature.rs`):
    - Version header must be `1`; the HMAC covers
@@ -506,6 +510,51 @@ outages and pending confirmations resume where they stopped.
     - Tests: the schedule tests at the end of `tests/pipeline.rs`, the
       schedule tests in `src/db.rs`, parsing in `src/schedule.rs`.
 
+18. **A brief only reads, never asks, and runs at most once a day**
+    (`src/brief.rs`, `Agent::start`/`handle_tool_turn`/`brief_of`,
+    `Worker::fire_briefs`, `Db::fire_brief`).
+    - `[[briefs]]` entries are checked by `Config::prune_briefs`
+      (`Brief::new`): a bad one (unknown profile, a profile with `require`,
+      bad time or day, empty prompt, a literal `read_tools` entry outside the
+      profile's `tools`, with no `allow` rule (`Policies::may_allow`), or
+      under `ringmaster/`) is a warning in `mcp_warnings` and that brief is
+      dropped; `check-config` fails. Never a hard error for the service.
+    - Offered tools (`Agent::start`): the profile's `ToolFilter` as always,
+      plus `Brief::permits`: the server's `readOnlyHint`
+      (`DiscoveredTool::read_only`, not persisted) or a `read_tools` glob,
+      and `may_allow`. Others are audited `brief_tools_withheld`. The
+      `ringmaster/*` tools are never added (`offers_schedule` is false for
+      brief jobs). `allow` alone is not enough: many `allow` tools write.
+    - Every call is still planned with its arguments (`plan_call`); for a
+      brief, `Confirm` and `Authorised` become `Reject(BRIEF_REFUSAL)`
+      before the approval step, and the mode is `Manual`, so no call is
+      ever parked, sent to ntfy for Approve/Deny, or judged. Brief jobs have
+      no `CodeAuth`.
+    - A brief job never opens a follow-up window nor records
+      `replied_at_ms` (`open_window`), and never continues one
+      (`Agent::follow_up`). Its first message is `brief_text`; with servers
+      down the reply ends `Unavailable: <servers>.` (no "You said").
+    - Scheduling: no timers. `Worker::fire_briefs(now)` runs on every loop
+      pass (not in `tick`: tests pass a time), `next_brief_due` joins the
+      loop's wake-up. Per enabled brief, `last_due` (DST: jiff's compatible
+      disambiguation, keyed by the civil date) is queued by `fire_brief`
+      (`INSERT OR IGNORE` on the partial unique index `(name, day) WHERE
+      manual = 0`, delivery `ringmaster-brief-<run>`, trigger
+      `brief:<name>`, recorded at the due time, prompt as transcript, source
+      `brief`, all one transaction) or, when later than `max_late_secs`,
+      recorded `skipped` (`brief_skipped`, no notification). A brief job's
+      max age is its `max_late_secs`. From then on it is an ordinary job.
+    - `ringmaster brief run <name>` writes a `requested` row through the
+      same database (no network or new route) and waits; the service's next
+      pass queues it (`queue_requested_brief`), or refuses it (unknown to
+      the service) or expires it; an unanswered request is `withdrawn` by
+      the CLI. Manual runs never count as the day's scheduled run.
+    - The reply is spoken by the `[reply.speech]` rules of the brief's
+      profile (invariant 16).
+    - Tests: the brief tests at the end of `tests/pipeline.rs` (a fake
+      "info" MCP server with `readOnlyHint` annotations), `src/brief.rs`,
+      the brief tests in `src/db.rs`, `may_allow` in `src/policy.rs`.
+
 Other behaviour to keep: `GET /confirm/*` never changes state; confirmation
 tokens are 256-bit, stored hashed (`hash_token`), single use, and expire after
 `confirmation_ttl_secs` (no answer counts as deny). Jobs older than
@@ -541,6 +590,10 @@ tokens are 256-bit, stored hashed (`hash_token`), single use, and expire after
   (`hang_requests_containing`). `queue_command` queues a job with a phone
   transcription; `harness_full` wraps the tool backend (see
   `PanickingTools`).
+- Briefs: `tick` does not fire briefs; call `h.worker.fire_briefs(t)` and
+  then `tick`. `brief_slot(ago)` gives the local time and weekday of a brief
+  that has just been due, `brief_harness` adds a fake "info" MCP server with
+  `readOnlyHint` annotations.
 - Health and alerts: the harness has `health` and a `watchdog` that sends
   to the same recorder. Call `h.watchdog.check(t)` with an explicit time
   (move heartbeats with `h.health.beat_worker`) instead of sleeping; read

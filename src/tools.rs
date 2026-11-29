@@ -27,6 +27,9 @@ pub struct DiscoveredTool {
     pub name: String,
     pub description: String,
     pub input_schema: Map<String, Value>,
+    /// The server marks it read-only (MCP `readOnlyHint`). A hint from the
+    /// server, not a guarantee; only briefs (`src/brief.rs`) look at it.
+    pub read_only: bool,
 }
 
 impl DiscoveredTool {
@@ -352,6 +355,11 @@ impl McpBackend {
                             name: t.name.to_string(),
                             description: t.description.map(|d| d.to_string()).unwrap_or_default(),
                             input_schema: (*t.input_schema).clone(),
+                            read_only: t
+                                .annotations
+                                .as_ref()
+                                .and_then(|a| a.read_only_hint)
+                                .unwrap_or(false),
                         })
                         .collect());
                 }
@@ -515,6 +523,7 @@ mod tests {
             name: name.into(),
             description: String::new(),
             input_schema: Map::new(),
+            read_only: false,
         }
     }
 

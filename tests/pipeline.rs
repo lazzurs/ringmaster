@@ -6767,3 +6767,492 @@ async fn a_due_reminder_is_spoken_like_a_reply() {
         vec![PRESENCE.to_string(), spoke("Check the oven.")]
     );
 }
+
+// ------------------------------------------------------------------ briefs
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct CityArgs {
+    city: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct TaskArgs {
+    title: String,
+}
+
+/// A read-mostly MCP server ("info"): two tools its server marks read-only,
+/// one read tool without the hint, and one that writes.
+#[derive(Clone)]
+struct Info {
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+#[tool_router]
+impl Info {
+    #[tool(
+        description = "Today's weather for a city",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_weather(
+        &self,
+        Parameters(a): Parameters<CityArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("get_weather {}", a.city));
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            "Sunny, 12 C",
+        )]))
+    }
+
+    #[tool(description = "A secret note", annotations(read_only_hint = true))]
+    async fn get_secret(&self) -> Result<CallToolResult, McpError> {
+        self.calls.lock().unwrap().push("get_secret".into());
+        Ok(CallToolResult::success(vec![ContentBlock::text("hidden")]))
+    }
+
+    #[tool(description = "List open tasks")]
+    async fn list_tasks(&self) -> Result<CallToolResult, McpError> {
+        self.calls.lock().unwrap().push("list_tasks".into());
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            "Water the plants",
+        )]))
+    }
+
+    #[tool(description = "Add a task")]
+    async fn add_task(
+        &self,
+        Parameters(a): Parameters<TaskArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("add_task {}", a.title));
+        Ok(CallToolResult::success(vec![ContentBlock::text("added")]))
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for Info {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+}
+
+async fn start_info() -> (McpServerConfig, Arc<Mutex<Vec<String>>>, CancellationToken) {
+    let info = Info {
+        calls: Arc::new(Mutex::new(Vec::new())),
+    };
+    let calls = info.calls.clone();
+    let ct = CancellationToken::new();
+    let service = StreamableHttpService::new(
+        move || Ok(info.clone()),
+        LocalSessionManager::default().into(),
+        StreamableHttpServerConfig::default().with_cancellation_token(ct.child_token()),
+    );
+    let app = axum::Router::new().nest_service("/mcp", service);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = ct.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { stop.cancelled().await })
+            .await
+            .unwrap();
+    });
+    let cfg = McpServerConfig {
+        name: "info".into(),
+        url: format!("http://{addr}/mcp"),
+        ..Default::default()
+    };
+    (cfg, calls, ct)
+}
+
+/// The local time and weekday (`mon` ...) `ago` seconds before now in the
+/// test config's zone: a brief at that time on that day has just been due.
+fn brief_slot(ago: i64) -> (String, String) {
+    let tz = jiff::tz::TimeZone::get("Europe/Dublin").unwrap();
+    let t = jiff::Timestamp::from_second(now() - ago)
+        .unwrap()
+        .to_zoned_datetime(tz);
+    (
+        t.strftime("%H:%M").to_string(),
+        t.strftime("%a").to_string().to_ascii_lowercase(),
+    )
+}
+
+/// A `[[briefs]]` entry for the "brief" profile.
+fn brief_entry(name: &str, at: &str, day: &str, extra: &str) -> String {
+    format!(
+        "[[briefs]]\nname = \"{name}\"\nschedule = \"{at}\"\ndays = [\"{day}\"]\nprofile = \"brief\"\n\
+         prompt = \"Brief me: the weather and my tasks.\"\n{extra}\n"
+    )
+}
+
+/// The test config (one job at a time) with the "info" policies, a "brief"
+/// profile that could reach every tool (Ringmaster's included), scheduling
+/// and follow-ups on, and `briefs`.
+fn brief_config(briefs: &str, extra: &str) -> String {
+    format!(
+        r#"{}
+[agent.follow_up]
+enabled = true
+after = "any"
+
+[schedule]
+enabled = true
+profiles = ["command", "brief"]
+
+[[tool_policies]]
+match = "info/get_weather"
+when = {{ "/city" = "hidden*" }}
+policy = "confirm"
+
+[[tool_policies]]
+match = "info/get_secret"
+policy = "confirm"
+
+[[tool_policies]]
+match = "info/*"
+policy = "allow"
+
+[[tool_policies]]
+match = "ringmaster/*"
+policy = "allow"
+
+[profiles.brief]
+triggers = []
+tools = ["info/*", "home/*", "calendar/*", "ringmaster/*"]
+system_prompt = "Brief mode."
+
+{briefs}
+{extra}
+"#,
+        config_agent("worker_concurrency = 1")
+    )
+}
+
+struct BriefHarness {
+    h: Harness,
+    info_calls: Arc<Mutex<Vec<String>>>,
+    _info_stop: CancellationToken,
+}
+
+async fn brief_harness(config: &str, turns: Vec<Value>, dead: bool) -> BriefHarness {
+    let (info, info_calls, info_stop) = start_info().await;
+    let h = harness_config(config, turns, None, move |home| {
+        let mut s = vec![home, info];
+        if dead {
+            s.push(dead_server("calendar"));
+        }
+        s
+    })
+    .await;
+    BriefHarness {
+        h,
+        info_calls,
+        _info_stop: info_stop,
+    }
+}
+
+fn brief_runs(h: &Harness) -> Vec<(String, String, bool, Option<i64>)> {
+    let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+    let mut st = conn
+        .prepare("SELECT name, status, manual, job_id FROM brief_runs ORDER BY id")
+        .unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn audit_kinds(h: &Harness, kind: &str) -> Vec<Value> {
+    let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+    let mut st = conn
+        .prepare("SELECT detail FROM audit WHERE kind = ?1 ORDER BY id")
+        .unwrap();
+    st.query_map([kind], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|d| serde_json::from_str(&d.unwrap()).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_brief_runs_at_its_time_with_read_only_tools_and_only_once_a_day() {
+    let (at, day) = brief_slot(90);
+    let b = brief_harness(
+        &brief_config(
+            &brief_entry("morning", &at, &day, "read_tools = [\"info/list_tasks\"]"),
+            "",
+        ),
+        vec![
+            multi_tool_turn(&[
+                (
+                    "toolu_1",
+                    "info__get_weather",
+                    json!({"city": "Springfield"}),
+                ),
+                ("toolu_2", "info__list_tasks", json!({})),
+                // Not offered (it writes): unknown.
+                ("toolu_3", "info__add_task", json!({"title": "x"})),
+                // Offered, but `confirm` with these arguments: refused,
+                // never asked.
+                (
+                    "toolu_4",
+                    "info__get_weather",
+                    json!({"city": "hidden-valley"}),
+                ),
+            ]),
+            final_turn("Sunny, 12 C. One task: water the plants."),
+        ],
+        false,
+    )
+    .await;
+    let h = &b.h;
+    h.worker.fire_briefs(now()).await;
+    tick(h).await;
+
+    // Only tools that are read-only (hinted or listed) and can be allowed;
+    // never the home tools (allowed, but not read-only), get_secret
+    // (`confirm`) or Ringmaster's own (not even listed, although the profile
+    // is in schedule.profiles and allows ringmaster/*).
+    assert_eq!(offered(h, 0), vec!["info__get_weather", "info__list_tasks"]);
+    let withheld = audit_kinds(h, "brief_tools_withheld");
+    let withheld = withheld[0]["tools"].as_array().unwrap();
+    for t in ["info/add_task", "info/get_secret", "home/set_light"] {
+        assert!(
+            withheld.iter().any(|w| w == t),
+            "{t} not withheld: {withheld:?}"
+        );
+    }
+    let (first, _) = last_user_text(h, 0);
+    assert!(first.contains("Gesture: brief:morning"), "{first}");
+    assert!(first.contains("Transcript source: brief"), "{first}");
+    assert!(
+        first.contains(&format!(
+            "Brief: this is the \"morning\" brief, scheduled for {at}"
+        )),
+        "{first}"
+    );
+    assert!(
+        first.contains("Brief me: the weather and my tasks."),
+        "{first}"
+    );
+    assert_eq!(
+        *b.info_calls.lock().unwrap(),
+        vec!["get_weather Springfield", "list_tasks"]
+    );
+    let results = h.claude_seen.lock().unwrap()[1]["messages"][2]["content"].clone();
+    let text = |i: usize| {
+        results[i]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert!(text(2).contains("Unknown tool"), "{}", text(2));
+    assert!(text(3).contains("this is a brief"), "{}", text(3));
+    assert!(h.mcp_calls.lock().unwrap().is_empty());
+
+    // One notification: the reply, no Approve/Deny, no follow-up window.
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].title, "Ringmaster brief: morning");
+    assert_eq!(notes[0].body, "Sunny, 12 C. One task: water the plants.");
+    assert_eq!(notes[0].kind, Kind::Result);
+    let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+    let (replied, until): (Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT replied_at_ms, follow_up_until_ms FROM jobs WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((replied, until), (None, None));
+    assert_eq!(audit_kinds(h, "brief_queued")[0]["manual"], false);
+
+    // Again on the next passes (or after a restart, which only has the
+    // database): nothing more today.
+    for _ in 0..3 {
+        h.worker.fire_briefs(now()).await;
+        tick(h).await;
+    }
+    assert!(h.notes.take().is_empty());
+    assert_eq!(h.claude_seen.lock().unwrap().len(), 2);
+    assert_eq!(
+        brief_runs(h),
+        vec![("morning".into(), "queued".into(), false, Some(1))]
+    );
+}
+
+#[tokio::test]
+async fn briefs_skip_other_days_disabled_ones_and_runs_missed_by_too_much() {
+    let (at, day) = brief_slot(90);
+    let (late_at, late_day) = brief_slot(2 * 3600);
+    // A day other than the one just due.
+    let other = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+        .into_iter()
+        .find(|d| *d != day)
+        .unwrap();
+    let briefs = [
+        brief_entry("weekly", &at, other, ""),
+        brief_entry("lunch", &at, &day, "enabled = false"),
+        brief_entry("early", &late_at, &late_day, ""),
+        brief_entry("lenient", &late_at, &late_day, "max_late_secs = 10800"),
+    ]
+    .concat();
+    let b = brief_harness(
+        &brief_config(&briefs, ""),
+        vec![final_turn("Late but useful.")],
+        false,
+    )
+    .await;
+    let h = &b.h;
+    h.worker.fire_briefs(now()).await;
+    tick(h).await;
+
+    let runs = brief_runs(h);
+    // "weekly": its last time was days ago, so it is skipped, not sent;
+    // "lunch" is off; "early" is two hours late (limit one hour) and
+    // skipped; "lenient" allows three hours and runs.
+    assert!(
+        runs.contains(&("weekly".into(), "skipped".into(), false, None)),
+        "{runs:?}"
+    );
+    assert!(
+        runs.contains(&("early".into(), "skipped".into(), false, None)),
+        "{runs:?}"
+    );
+    assert!(
+        runs.contains(&("lenient".into(), "queued".into(), false, Some(1))),
+        "{runs:?}"
+    );
+    assert!(!runs.iter().any(|r| r.0 == "lunch"), "{runs:?}");
+    let skipped = audit_kinds(h, "brief_skipped");
+    assert_eq!(skipped.len(), 2, "{skipped:?}");
+    assert!(skipped.iter().all(|s| s["limit_secs"] == 3600));
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].title, "Ringmaster brief: lenient");
+
+    // Skipped stays skipped.
+    h.worker.fire_briefs(now()).await;
+    tick(h).await;
+    assert!(h.notes.take().is_empty());
+    assert_eq!(brief_runs(h).len(), 3);
+}
+
+#[tokio::test]
+async fn a_brief_can_be_run_by_hand_and_unknown_or_unanswered_requests_are_not_run() {
+    let (at, day) = brief_slot(5 * 3600);
+    let b = brief_harness(
+        &brief_config(&brief_entry("morning", &at, &day, "enabled = false"), ""),
+        vec![final_turn("Sunny.")],
+        false,
+    )
+    .await;
+    let h = &b.h;
+    let config = h.worker.config.clone();
+
+    // Asked for by hand: the service's loop queues it.
+    let worker = h.worker.clone();
+    let (asked, ()) = tokio::join!(
+        ringmaster::brief::request_on(&h.db, &config, "morning", Duration::from_secs(10)),
+        async move {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            worker.fire_briefs(now()).await;
+        }
+    );
+    assert_eq!(
+        asked.unwrap(),
+        ringmaster::brief::Requested::Queued { job: 1 }
+    );
+    tick(h).await;
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].title, "Ringmaster brief: morning");
+    assert_eq!(notes[0].body, "Sunny.");
+    let (first, _) = last_user_text(h, 0);
+    assert!(
+        first.contains("Brief: this is the \"morning\" brief, asked for at"),
+        "{first}"
+    );
+    // A manual run is not the day's scheduled one.
+    assert_eq!(
+        brief_runs(h),
+        vec![("morning".into(), "queued".into(), true, Some(1))]
+    );
+
+    // Nobody picked it up: withdrawn, so it never runs later by surprise.
+    let asked = ringmaster::brief::request_on(&h.db, &config, "morning", Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(asked, ringmaster::brief::Requested::NotPickedUp);
+    h.worker.fire_briefs(now()).await;
+    tick(h).await;
+    assert!(h.notes.take().is_empty());
+    assert_eq!(brief_runs(h)[1].1, "withdrawn");
+
+    // A name this config does not have is refused here, and by the service
+    // if it comes from another config.
+    assert!(
+        ringmaster::brief::request_on(&h.db, &config, "nope", Duration::ZERO)
+            .await
+            .is_err()
+    );
+    h.db.request_brief("nope", "2026-11-30", now())
+        .await
+        .unwrap();
+    h.worker.fire_briefs(now()).await;
+    assert_eq!(brief_runs(h)[2].1, "refused");
+    assert_eq!(audit_kinds(h, "brief_refused")[0]["status"], "refused");
+    tick(h).await;
+    assert_eq!(h.claude_seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_brief_with_a_server_down_says_which_part_is_unavailable() {
+    let (at, day) = brief_slot(60);
+    let b = brief_harness(
+        &brief_config(&brief_entry("morning", &at, &day, ""), ""),
+        vec![final_turn("Sunny. Calendar unavailable.")],
+        true,
+    )
+    .await;
+    let h = &b.h;
+    h.worker.fire_briefs(now()).await;
+    tick(h).await;
+    let (first, _) = last_user_text(h, 0);
+    assert!(first.contains("Unavailable right now"), "{first}");
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    // The prompt is not quoted back as something the user said.
+    assert_eq!(
+        notes[0].body,
+        "Sunny. Calendar unavailable.\n\nUnavailable: calendar."
+    );
+    assert_eq!(notes[0].kind, Kind::Result);
+    assert_eq!(
+        h.db.get_job(1).await.unwrap().unwrap().status,
+        JobStatus::Done
+    );
+}
+
+#[tokio::test]
+async fn a_brief_is_spoken_when_its_profile_is_listed_for_speech() {
+    let (at, day) = brief_slot(60);
+    let config = format!(
+        "{}\n[profiles.brief]\ntriggers = []\ntools = []\nsystem_prompt = \"Brief mode.\"\n{}",
+        speech_config("", "profiles = [\"command\", \"brief\"]"),
+        brief_entry("morning", &at, &day, "")
+    );
+    let s = speech_harness(&config, vec![final_turn("Good morning. Sunny.")]).await;
+    let h = &s.h;
+    h.worker.fire_briefs(now()).await;
+    tick(h).await;
+    assert_eq!(h.notes.take()[0].body, "Good morning. Sunny.");
+    assert_eq!(
+        ha_calls(&s),
+        vec![PRESENCE.to_string(), spoke("Good morning. Sunny.")]
+    );
+}
