@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.15](https://github.com/lazzurs/ringmaster/compare/v0.1.14...v0.1.15) (2026-11-29)
+
+
+### Features
+
+* schedule reminders and requests for later ([#44](https://github.com/lazzurs/ringmaster/issues/44)) ([d338e8b](https://github.com/lazzurs/ringmaster/commit/d338e8b7bd98a2f073b73ceadd1a79f2e2afd9a5)), closes [#36](https://github.com/lazzurs/ringmaster/issues/36)
+
 ## [0.1.14](https://github.com/lazzurs/ringmaster/compare/v0.1.13...v0.1.14) (2026-11-29)
 
 
