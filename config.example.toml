@@ -289,6 +289,36 @@ topic = "ringmaster-change-me-to-something-unguessable"
 # profiles = ["command"]  # whose jobs may schedule; never a capture
 # max_late_secs = 3600    # missed by more (Ringmaster down): dropped, and you are told
 
+# Briefs (none by default): a profile run at a set time with a fixed prompt,
+# no recording needed; the reply goes to ntfy (titled "Ringmaster brief:
+# <name>") and is spoken if the profile is in [reply.speech] profiles. Nobody
+# is there to approve anything, so a brief only reads:
+#   - it is offered only tools that are read-only, either marked so by their
+#     server (MCP readOnlyHint) or listed in its read_tools, that are in the
+#     profile's tools and whose [[tool_policies]] can be "allow";
+#   - every call is checked again: anything but "allow" (confirm, ask, code,
+#     deny) is refused, never asked; the classifier and judge are not used;
+#   - Ringmaster's own ringmaster/* tools are never offered, and a brief
+#     opens no follow-up window.
+# Times are in agent.timezone (daylight saving included). At most one run
+# per brief and day, also across restarts; a run missed by more than
+# max_late_secs (Ringmaster was down) is skipped, not sent late. A server
+# that is down leaves its part out ("Unavailable: <server>." at the end).
+# Test one now, where the service runs:
+#   docker compose exec ringmaster ringmaster brief run morning
+# A bad entry is a start-up warning and that brief is off (check-config
+# fails), as is a read_tools entry with no "allow" rule.
+# [[briefs]]
+# name = "morning"
+# schedule = "07:30"
+# days = ["mon", "tue", "wed", "thu", "fri"]   # left out: every day
+# profile = "brief"
+# prompt = "Morning brief: today's calendar, tasks due today or overdue, the weather and the alarm state. Five short lines."
+# # Tools that only read but whose server does not say so (readOnlyHint):
+# read_tools = ["nextcloud/deck_get_*"]
+# max_late_secs = 3600   # missed by more: skipped (60-86400); also the job's max age
+# enabled = true         # false: no schedule, `brief run` still works
+
 # ---------------------------------------------------------------- MCP servers
 # Streamable HTTP endpoints on the internal compose network.
 
@@ -510,3 +540,12 @@ rather than guess by replying with the options. If the request needs a tool
 you do not have, say so instead of improvising. Reply with what changed,
 e.g. "Moved 'Book dentist' to Done."
 """
+
+# For [[briefs]]: not selectable from the ring (no triggers), read tools only.
+# [profiles.brief]
+# triggers = []
+# tools = ["nextcloud/deck_get_*", "homeassistant/*GetLiveContext"]
+# system_prompt = """
+# Brief mode. Give the summary asked for in short plain lines. If something
+# is unavailable, say so in a few words and give the rest.
+# """

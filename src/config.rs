@@ -78,10 +78,18 @@ pub struct Config {
     /// that run later (`src/schedule.rs`).
     #[serde(default)]
     pub schedule: ScheduleConfig,
-    /// Problems with individual `[[mcp_servers]]` entries. Those entries are
-    /// dropped instead of stopping the service; `check-config` reports them.
+    /// `[[briefs]]`: summaries run at a set time from a fixed prompt, with
+    /// read-only tools (`src/brief.rs`).
+    #[serde(default)]
+    pub briefs: Vec<BriefConfig>,
+    /// Problems with individual `[[mcp_servers]]` and `[[briefs]]` entries
+    /// (and `[reply.speech]`'s server). Those entries are dropped instead of
+    /// stopping the service; `check-config` reports them.
     #[serde(skip)]
     pub mcp_warnings: Vec<String>,
+    /// The usable `[[briefs]]`, checked and compiled by `prune_briefs`.
+    #[serde(skip)]
+    pub valid_briefs: Vec<crate::brief::Brief>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -570,6 +578,53 @@ impl Default for ScheduleConfig {
         }
     }
 }
+
+/// `[[briefs]]`: a summary that runs a profile with a fixed prompt at a set
+/// time, with no recording and no one present: read-only tools only, never
+/// an approval request (`src/brief.rs`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BriefConfig {
+    /// Lowercase letters, digits, `-` and `_`; used in `ringmaster brief
+    /// run <name>` and the job's trigger (`brief:<name>`).
+    pub name: String,
+    /// Local time in `agent.timezone`, `HH:MM`.
+    pub schedule: String,
+    /// Weekdays it runs on (`mon` ... `sun`); empty or left out: every day.
+    #[serde(default)]
+    pub days: Vec<String>,
+    /// The profile it runs as (no `require`). Its `tools` and
+    /// `[[tool_policies]]` apply, and only read-only tools are offered.
+    pub profile: String,
+    /// What the model is asked, every time.
+    pub prompt: String,
+    /// Tools (globs over `<server>/<tool>`) the brief may use although their
+    /// server does not mark them read-only (MCP `readOnlyHint`). List only
+    /// tools that never change anything.
+    #[serde(default)]
+    pub read_tools: Vec<String>,
+    /// A run missed by more than this (Ringmaster was down) is skipped, not
+    /// sent late. Its job is also started and retried only until this long
+    /// after its time (instead of `job_max_age_secs`).
+    #[serde(default = "default_brief_max_late_secs")]
+    pub max_late_secs: u64,
+    /// `false` keeps it configured (and runnable by hand) without the
+    /// schedule.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_brief_max_late_secs() -> u64 {
+    3600
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Bounds for `[[briefs]]`.
+pub const MAX_BRIEFS: usize = 20;
+pub const MAX_BRIEF_LATE_SECS: u64 = 86_400;
 
 /// Bounds for `[schedule]`.
 pub const MAX_SCHEDULES_PENDING: u32 = 1000;
@@ -1516,6 +1571,7 @@ impl Config {
         cfg.prune_mcp_servers();
         cfg.validate()?;
         cfg.check_speech_server();
+        cfg.prune_briefs();
         Ok(cfg)
     }
 
@@ -1898,6 +1954,35 @@ impl Config {
                 s.server
             ));
         }
+    }
+
+    /// Check `[[briefs]]` and keep the usable ones in `valid_briefs`. A bad
+    /// entry (or one that could reach a tool it may not use without asking)
+    /// is a warning, like a bad `[[mcp_servers]]` entry: the service runs
+    /// without that brief, `check-config` fails.
+    fn prune_briefs(&mut self) {
+        let mut valid: Vec<crate::brief::Brief> = Vec::new();
+        for (i, b) in self.briefs.iter().enumerate() {
+            let problem = if i >= MAX_BRIEFS {
+                Err(anyhow::anyhow!("more than {MAX_BRIEFS} briefs"))
+            } else if valid.iter().any(|v| v.name == b.name) {
+                Err(anyhow::anyhow!("duplicate name (the first entry is used)"))
+            } else {
+                crate::brief::Brief::new(b, self)
+            };
+            match problem {
+                Ok(brief) => valid.push(brief),
+                Err(e) => self
+                    .mcp_warnings
+                    .push(format!("brief {:?} ignored: {e:#}", b.name)),
+            }
+        }
+        self.valid_briefs = valid;
+    }
+
+    /// A usable `[[briefs]]` entry by name.
+    pub fn brief(&self, name: &str) -> Option<&crate::brief::Brief> {
+        self.valid_briefs.iter().find(|b| b.name == name)
     }
 
     pub fn validate(&self) -> Result<()> {

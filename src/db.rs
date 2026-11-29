@@ -21,7 +21,7 @@ use serde_json::Value;
 use crate::agent::AgentState;
 use crate::schedule::Kind as ScheduleKind;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const MIGRATION_1: &str = r#"
 CREATE TABLE deliveries (
@@ -145,6 +145,31 @@ PRAGMA user_version = 4;
 COMMIT;
 "#;
 
+/// Briefs (`[[briefs]]`, `src/brief.rs`): one row per scheduled run (at
+/// most one per brief and local day: the partial unique index) and per
+/// manual run (`ringmaster brief run`), and the job each became. One
+/// transaction, the version bump included.
+const MIGRATION_5: &str = r#"
+BEGIN;
+CREATE TABLE brief_runs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL,
+    day         TEXT NOT NULL,
+    manual      INTEGER NOT NULL,
+    due_at      INTEGER NOT NULL,
+    created_at  INTEGER NOT NULL,
+    status      TEXT NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    job_id      INTEGER,
+    note        TEXT
+);
+CREATE UNIQUE INDEX brief_runs_day ON brief_runs(name, day) WHERE manual = 0;
+CREATE INDEX brief_runs_status ON brief_runs(status);
+ALTER TABLE jobs ADD COLUMN brief_run_id INTEGER;
+PRAGMA user_version = 5;
+COMMIT;
+"#;
+
 /// A lockout of `code` actions after too many wrong codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lockout {
@@ -245,6 +270,59 @@ pub struct Job {
     pub follows: Option<i64>,
     /// Set for a job made from a schedule when it was due.
     pub schedule: Option<ScheduledRun>,
+    /// Set for a brief's job (`[[briefs]]`).
+    pub brief: Option<BriefJob>,
+}
+
+/// The brief run a job was made for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BriefJob {
+    /// The `brief_runs` row.
+    pub run_id: i64,
+    pub name: String,
+    /// Unix seconds: the brief's time (a manual run: when it was asked for).
+    pub due_at: i64,
+    /// Asked for with `ringmaster brief run`.
+    pub manual: bool,
+}
+
+/// A `brief_runs` row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BriefRun {
+    pub id: i64,
+    pub name: String,
+    /// The local date it is for (`YYYY-MM-DD`).
+    pub day: String,
+    pub manual: bool,
+    pub due_at: i64,
+    pub created_at: i64,
+    /// Scheduled: `queued` or `skipped`. Manual: `requested`, then
+    /// `queued`, `refused`, `expired` or `withdrawn`.
+    pub status: String,
+    pub job_id: Option<i64>,
+    /// Why it was skipped or refused.
+    pub note: Option<String>,
+}
+
+/// A brief run to queue: its job runs `profile` with `prompt` as the
+/// transcript.
+#[derive(Debug, Clone)]
+pub struct NewBriefJob {
+    pub name: String,
+    pub day: String,
+    pub due_at: i64,
+    pub now: i64,
+    pub profile: String,
+    pub prompt: String,
+}
+
+/// What [`Db::fire_brief`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BriefFired {
+    /// Queued as this job.
+    Queued(i64),
+    /// This brief already ran (or was skipped) for that day.
+    AlreadyDone,
 }
 
 /// The schedule a job was made from.
@@ -649,6 +727,9 @@ impl Db {
         }
         if version < 4 {
             conn.execute_batch(MIGRATION_4)?;
+        }
+        if version < 5 {
+            conn.execute_batch(MIGRATION_5)?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self {
@@ -1207,6 +1288,135 @@ impl Db {
         .await
     }
 
+    // ---- briefs ----
+
+    /// Whether brief `name` already has its scheduled run for `day` (queued
+    /// or skipped). A plain read, so the worker loop can ask on every pass.
+    pub async fn brief_done(&self, name: &str, day: &str) -> Result<bool> {
+        let (name, day) = (name.to_string(), day.to_string());
+        self.call(move |c| {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM brief_runs WHERE name = ?1 AND day = ?2 AND manual = 0)",
+                params![name, day],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+    }
+
+    /// Queue the scheduled run of a brief for its day: the run row, a
+    /// delivery (`ringmaster-brief-<run id>`, trigger `brief:<name>`,
+    /// "recorded" at its time) and a queued job holding the prompt as its
+    /// transcript, in one transaction. At most once per brief and day,
+    /// whatever happens around it (restarts, two passes at once).
+    pub async fn fire_brief(&self, b: NewBriefJob) -> Result<BriefFired> {
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let n = tx.execute(
+                "INSERT OR IGNORE INTO brief_runs (name, day, manual, due_at, created_at, status, updated_at) \
+                 VALUES (?1, ?2, 0, ?3, ?4, 'queued', ?4)",
+                params![b.name, b.day, b.due_at, b.now],
+            )?;
+            if n == 0 {
+                return Ok(BriefFired::AlreadyDone);
+            }
+            let run = tx.last_insert_rowid();
+            let job = queue_brief_job(&tx, run, &b)?;
+            tx.commit()?;
+            Ok(BriefFired::Queued(job))
+        })
+        .await
+    }
+
+    /// Record that the scheduled run of a brief for `day` was missed by too
+    /// much and skipped. `false` when that day already has its run.
+    pub async fn skip_brief(
+        &self,
+        name: &str,
+        day: &str,
+        due_at: i64,
+        now: i64,
+        note: &str,
+    ) -> Result<bool> {
+        let (name, day, note) = (name.to_string(), day.to_string(), note.to_string());
+        self.call(move |c| {
+            Ok(c.execute(
+                "INSERT OR IGNORE INTO brief_runs (name, day, manual, due_at, created_at, status, updated_at, note) \
+                 VALUES (?1, ?2, 0, ?3, ?4, 'skipped', ?4, ?5)",
+                params![name, day, due_at, now, note],
+            )? == 1)
+        })
+        .await
+    }
+
+    /// Ask the running service for a run of brief `name` now (`ringmaster
+    /// brief run`): a `requested` row its worker loop picks up.
+    pub async fn request_brief(&self, name: &str, day: &str, now: i64) -> Result<i64> {
+        let (name, day) = (name.to_string(), day.to_string());
+        self.call(move |c| {
+            c.execute(
+                "INSERT INTO brief_runs (name, day, manual, due_at, created_at, status, updated_at) \
+                 VALUES (?1, ?2, 1, ?3, ?3, 'requested', ?3)",
+                params![name, day, now],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+        .await
+    }
+
+    /// Manual runs waiting for the service, oldest first.
+    pub async fn requested_briefs(&self, limit: u32) -> Result<Vec<BriefRun>> {
+        self.call(move |c| brief_runs_where(c, "status = 'requested'", 0, limit))
+            .await
+    }
+
+    pub async fn get_brief_run(&self, id: i64) -> Result<Option<BriefRun>> {
+        self.call(move |c| Ok(brief_runs_where(c, "id = ?1", id, 1)?.pop()))
+            .await
+    }
+
+    /// Turn a requested manual run into a queued job (as [`Db::fire_brief`]
+    /// does for a scheduled one). `None` when it is no longer requested
+    /// (withdrawn meanwhile).
+    pub async fn queue_requested_brief(&self, id: i64, b: NewBriefJob) -> Result<Option<i64>> {
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let n = tx.execute(
+                "UPDATE brief_runs SET status = 'queued', due_at = ?2, updated_at = ?2 \
+                 WHERE id = ?1 AND status = 'requested'",
+                params![id, b.due_at],
+            )?;
+            if n == 0 {
+                return Ok(None);
+            }
+            let job = queue_brief_job(&tx, id, &b)?;
+            tx.commit()?;
+            Ok(Some(job))
+        })
+        .await
+    }
+
+    /// End a manual run that is still `requested` with `status`
+    /// (`refused`, `expired`, `withdrawn`) and why. `false` when it was no
+    /// longer requested.
+    pub async fn close_brief_request(
+        &self,
+        id: i64,
+        status: &str,
+        note: &str,
+        now: i64,
+    ) -> Result<bool> {
+        let (status, note) = (status.to_string(), note.to_string());
+        self.call(move |c| {
+            Ok(c.execute(
+                "UPDATE brief_runs SET status = ?2, note = ?3, updated_at = ?4 \
+                 WHERE id = ?1 AND status = 'requested'",
+                params![id, status, note, now],
+            )? == 1)
+        })
+        .await
+    }
+
     // ---- follow-ups ----
 
     /// Record that a job replied at `replied_at_ms`, and until when a
@@ -1558,9 +1768,11 @@ fn load_job(c: &Connection, id: i64) -> Result<Option<Job>, LoadError> {
             "SELECT j.id, j.delivery_id, j.profile, j.status, j.attempts, j.created_at, j.transcript, \
              j.transcript_source, j.agent_state, j.retry_notified, d.trigger, d.recorded_at_ms, \
              d.audio_path, d.phone_transcription, d.phone_code, j.code_auth, j.follows, \
-             j.schedule_id, s.kind, s.text, s.due_at, s.created_at \
+             j.schedule_id, s.kind, s.text, s.due_at, s.created_at, \
+             j.brief_run_id, b.name, b.due_at, b.manual \
              FROM jobs j JOIN deliveries d ON d.delivery_id = j.delivery_id \
-             LEFT JOIN schedules s ON s.id = j.schedule_id WHERE j.id = ?1",
+             LEFT JOIN schedules s ON s.id = j.schedule_id \
+             LEFT JOIN brief_runs b ON b.id = j.brief_run_id WHERE j.id = ?1",
             [id],
             |r| {
                 Ok((
@@ -1589,6 +1801,7 @@ fn load_job(c: &Connection, id: i64) -> Result<Option<Job>, LoadError> {
                             .and_then(|s| serde_json::from_str(&s).ok()),
                         follows: r.get(16)?,
                         schedule: None,
+                        brief: None,
                     },
                     r.get::<_, Option<String>>(8)?,
                     (
@@ -1598,13 +1811,35 @@ fn load_job(c: &Connection, id: i64) -> Result<Option<Job>, LoadError> {
                         r.get::<_, Option<i64>>(20)?,
                         r.get::<_, Option<i64>>(21)?,
                     ),
+                    (
+                        r.get::<_, Option<i64>>(22)?,
+                        r.get::<_, Option<String>>(23)?,
+                        r.get::<_, Option<i64>>(24)?,
+                        r.get::<_, Option<bool>>(25)?,
+                    ),
                 ))
             },
         )
         .optional()?;
-    let Some((mut job, state, schedule)) = row else {
+    let Some((mut job, state, schedule, brief)) = row else {
         return Ok(None);
     };
+    match brief {
+        (None, ..) => {}
+        (Some(run_id), Some(name), Some(due_at), Some(manual)) => {
+            job.brief = Some(BriefJob {
+                run_id,
+                name,
+                due_at,
+                manual,
+            });
+        }
+        (Some(id), ..) => {
+            return Err(LoadError::Unreadable(format!(
+                "the job's brief run {id} is missing"
+            )));
+        }
+    }
     match schedule {
         (None, ..) => {}
         (Some(id), Some(kind), Some(text), Some(due_at), Some(created_at)) => {
@@ -1632,6 +1867,67 @@ fn load_job(c: &Connection, id: i64) -> Result<Option<Job>, LoadError> {
         );
     }
     Ok(Some(job))
+}
+
+/// The delivery and queued job of brief run `run` (inside the caller's
+/// transaction); also records the job on the run.
+fn queue_brief_job(tx: &rusqlite::Transaction<'_>, run: i64, b: &NewBriefJob) -> Result<i64> {
+    let delivery = format!("ringmaster-brief-{run}");
+    tx.execute(
+        "INSERT INTO deliveries (delivery_id, received_at, trigger, is_test, recorded_at_ms, \
+         client, profile, outcome) VALUES (?1, ?2, ?3, 0, ?4, 'ringmaster', ?5, 'queued')",
+        params![
+            delivery,
+            b.now,
+            crate::brief::trigger(&b.name),
+            b.due_at.saturating_mul(1000),
+            b.profile
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO jobs (delivery_id, profile, status, next_attempt_at, created_at, updated_at, \
+         transcript, transcript_source, brief_run_id) \
+         VALUES (?1, ?2, 'queued', ?3, ?3, ?3, ?4, ?5, ?6)",
+        params![
+            delivery,
+            b.profile,
+            b.now,
+            b.prompt,
+            crate::brief::SOURCE,
+            run
+        ],
+    )?;
+    let job = tx.last_insert_rowid();
+    tx.execute(
+        "UPDATE brief_runs SET job_id = ?2, updated_at = ?3 WHERE id = ?1",
+        params![run, job, b.now],
+    )?;
+    Ok(job)
+}
+
+/// Brief runs matching `filter` (which may use `?1` = `arg`), oldest first.
+fn brief_runs_where(c: &Connection, filter: &str, arg: i64, limit: u32) -> Result<Vec<BriefRun>> {
+    let sql = format!(
+        "SELECT id, name, day, manual, due_at, created_at, status, job_id, note \
+         FROM brief_runs WHERE {filter} AND ?1 = ?1 ORDER BY id LIMIT ?2"
+    );
+    let mut st = c.prepare(&sql)?;
+    let rows = st
+        .query_map(params![arg, limit], |r| {
+            Ok(BriefRun {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                day: r.get(2)?,
+                manual: r.get(3)?,
+                due_at: r.get(4)?,
+                created_at: r.get(5)?,
+                status: r.get(6)?,
+                job_id: r.get(7)?,
+                note: r.get(8)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 fn load_schedule(c: &Connection, id: i64) -> Result<Option<Schedule>> {
@@ -2734,5 +3030,188 @@ mod tests {
         let due = db.due_schedules(5000, 10).await.unwrap();
         assert_eq!(due.len(), 1);
         assert!(db.fire_schedule(due[0].id, 5001).await.unwrap().is_some());
+    }
+
+    fn brief_job(day: &str, due_at: i64, now: i64) -> NewBriefJob {
+        NewBriefJob {
+            name: "morning".into(),
+            day: day.into(),
+            due_at,
+            now,
+            profile: "brief".into(),
+            prompt: "Summarise today.".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_brief_runs_once_per_day_even_across_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("briefs.db");
+        let job = {
+            let db = Db::open(&path).unwrap();
+            assert!(!db.brief_done("morning", "2026-11-30").await.unwrap());
+            let BriefFired::Queued(job) = db
+                .fire_brief(brief_job("2026-11-30", 1000, 1005))
+                .await
+                .unwrap()
+            else {
+                panic!("not queued");
+            };
+            assert_eq!(
+                db.fire_brief(brief_job("2026-11-30", 1000, 1010))
+                    .await
+                    .unwrap(),
+                BriefFired::AlreadyDone
+            );
+            job
+        };
+        // "Restarted".
+        let db = Db::open(&path).unwrap();
+        assert!(db.brief_done("morning", "2026-11-30").await.unwrap());
+        assert_eq!(
+            db.fire_brief(brief_job("2026-11-30", 1000, 2000))
+                .await
+                .unwrap(),
+            BriefFired::AlreadyDone
+        );
+        assert!(
+            !db.skip_brief("morning", "2026-11-30", 1000, 9000, "late")
+                .await
+                .unwrap()
+        );
+        assert_eq!(db.queue_depth().await.unwrap(), 1);
+        let j = ready(db.claim_next_job(2000, &[]).await.unwrap());
+        assert_eq!(j.id, job);
+        assert_eq!(j.trigger, "brief:morning");
+        assert_eq!(j.profile, "brief");
+        assert_eq!(j.transcript.as_deref(), Some("Summarise today."));
+        assert_eq!(j.transcript_source.as_deref(), Some("brief"));
+        assert_eq!(j.code_auth, None);
+        assert_eq!(j.schedule, None);
+        assert_eq!(j.origin(), 1000);
+        assert_eq!(
+            j.brief,
+            Some(BriefJob {
+                run_id: 1,
+                name: "morning".into(),
+                due_at: 1000,
+                manual: false
+            })
+        );
+        // The next day is a new run; a skipped day stays skipped.
+        assert!(
+            db.skip_brief("morning", "2026-12-01", 87_400, 99_000, "late")
+                .await
+                .unwrap()
+        );
+        assert!(db.brief_done("morning", "2026-12-01").await.unwrap());
+        assert_eq!(
+            db.fire_brief(brief_job("2026-12-01", 87_400, 99_001))
+                .await
+                .unwrap(),
+            BriefFired::AlreadyDone
+        );
+        // Another brief on the same day is its own.
+        let mut evening = brief_job("2026-11-30", 1000, 1005);
+        evening.name = "evening".into();
+        assert!(matches!(
+            db.fire_brief(evening).await.unwrap(),
+            BriefFired::Queued(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn manual_brief_requests_are_queued_once_or_closed() {
+        let db = Db::open_in_memory().unwrap();
+        // Manual runs do not count as the day's scheduled run, and there
+        // may be several.
+        let a = db
+            .request_brief("morning", "2026-11-30", 1000)
+            .await
+            .unwrap();
+        let b = db
+            .request_brief("morning", "2026-11-30", 1001)
+            .await
+            .unwrap();
+        assert!(!db.brief_done("morning", "2026-11-30").await.unwrap());
+        let ids: Vec<i64> = db
+            .requested_briefs(10)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids, vec![a, b]);
+        let job = db
+            .queue_requested_brief(a, brief_job("2026-11-30", 1002, 1002))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.queue_requested_brief(a, brief_job("2026-11-30", 1003, 1003))
+                .await
+                .unwrap(),
+            None
+        );
+        let run = db.get_brief_run(a).await.unwrap().unwrap();
+        assert_eq!((run.status.as_str(), run.job_id), ("queued", Some(job)));
+        let j = ready(db.claim_next_job(1002, &[]).await.unwrap());
+        assert!(j.brief.as_ref().unwrap().manual);
+        // Withdrawn before the service saw it: never queued.
+        assert!(
+            db.close_brief_request(b, "withdrawn", "too slow", 1050)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.close_brief_request(b, "refused", "x", 1051)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            db.queue_requested_brief(b, brief_job("2026-11-30", 1060, 1060))
+                .await
+                .unwrap(),
+            None
+        );
+        let run = db.get_brief_run(b).await.unwrap().unwrap();
+        assert_eq!(
+            (run.status.as_str(), run.note.as_deref()),
+            ("withdrawn", Some("too slow"))
+        );
+        assert!(db.requested_briefs(10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn version_4_databases_get_the_brief_runs_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v4.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            for m in [MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4] {
+                c.execute_batch(m).unwrap();
+            }
+            c.execute(
+                "INSERT INTO deliveries (delivery_id, received_at, trigger, is_test, outcome, \
+                 phone_transcription, profile) VALUES ('d', 1000, 't', 0, 'queued', 'hi', 'command')",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO jobs (delivery_id, profile, status, next_attempt_at, created_at, updated_at) \
+                 VALUES ('d', 'command', 'queued', 1000, 1000, 1000)",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let job = ready(db.claim_next_job(1000, &[]).await.unwrap());
+        assert_eq!(job.brief, None);
+        assert!(matches!(
+            db.fire_brief(brief_job("2026-11-30", 1000, 1005))
+                .await
+                .unwrap(),
+            BriefFired::Queued(_)
+        ));
     }
 }

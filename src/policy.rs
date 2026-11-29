@@ -234,6 +234,23 @@ impl Policies {
             .find(|r| r.tool.is_match(qualified))
             .is_some_and(|r| !r.conditional() && r.policy == Policy::Deny)
     }
+
+    /// Whether some call of the tool can be `allow`: a rule for it says
+    /// `allow` before any rule for it that looks at the tool name alone
+    /// says something else (no rule at all means `confirm`). Briefs
+    /// (`src/brief.rs`) are offered only such tools; every call is still
+    /// checked with its arguments.
+    pub fn may_allow(&self, qualified: &str) -> bool {
+        for r in self.rules.iter().filter(|r| r.tool.is_match(qualified)) {
+            if r.policy == Policy::Allow {
+                return true;
+            }
+            if !r.conditional() {
+                return false;
+            }
+        }
+        false
+    }
 }
 
 /// Which tools a profile may see.
@@ -327,6 +344,27 @@ mod tests {
         assert_eq!(p.first_match("web/search", &json!({})), None);
         // `matched` still defaults to confirm when nothing matches.
         assert_eq!(p.policy_for("web/search", &json!({})), Policy::Confirm);
+    }
+
+    #[test]
+    fn may_allow_needs_an_allow_rule_before_any_unconditional_other() {
+        let p = Policies::new(&[
+            when("ha/call_action", Policy::Deny, &[("/action", "lock.*")]),
+            rule("ha/*delete*", Policy::Deny),
+            rule("ha/render_template", Policy::Confirm),
+            when("ha/get_state", Policy::Confirm, &[("/entity", "secret.*")]),
+            rule("ha/*", Policy::Allow),
+        ])
+        .unwrap();
+        // A conditional rule before the allow leaves some calls allowed.
+        assert!(p.may_allow("ha/call_action"));
+        assert!(p.may_allow("ha/get_state"));
+        assert!(!p.may_allow("ha/delete_all"));
+        assert!(!p.may_allow("ha/render_template"));
+        // No rule: confirm.
+        assert!(!p.may_allow("web/search"));
+        let p = Policies::new(&[when("ha/x", Policy::Allow, &[("/a", "b")])]).unwrap();
+        assert!(p.may_allow("ha/x"));
     }
 
     #[test]

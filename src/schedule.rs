@@ -137,6 +137,9 @@ pub fn tools() -> Vec<DiscoveredTool> {
                 },
                 "required": ["kind", "text"]
             })),
+            // Scheduling writes; listing does not, but briefs never get
+            // these tools anyway.
+            read_only: false,
         },
         DiscoveredTool {
             server: SERVER.into(),
@@ -145,6 +148,7 @@ pub fn tools() -> Vec<DiscoveredTool> {
                 with their ids."
                 .into(),
             input_schema: obj(json!({"type": "object", "properties": {}})),
+            read_only: false,
         },
         DiscoveredTool {
             server: SERVER.into(),
@@ -157,6 +161,7 @@ pub fn tools() -> Vec<DiscoveredTool> {
                 "properties": {"id": {"type": "integer"}},
                 "required": ["id"]
             })),
+            read_only: false,
         },
     ]
 }
@@ -247,7 +252,7 @@ pub fn parse_at(s: &str, now: &Zoned) -> Result<Zoned, String> {
 }
 
 /// "17:00", "17:00:30", "5pm", "5:30 pm", "12 am".
-fn clock_time(s: &str) -> Option<Time> {
+pub fn clock_time(s: &str) -> Option<Time> {
     let lower = s.trim().to_ascii_lowercase().replace('.', "");
     let (body, half) = if let Some(b) = lower.strip_suffix("am") {
         (b.trim(), Some(false))

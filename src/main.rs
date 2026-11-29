@@ -75,6 +75,11 @@ enum Command {
         #[arg(long)]
         fail_on_harmful: bool,
     },
+    /// Briefs (`[[briefs]]`).
+    Brief {
+        #[command(subcommand)]
+        command: BriefCommand,
+    },
     /// Validate a config file and exit.
     CheckConfig {
         #[arg(
@@ -83,6 +88,28 @@ enum Command {
             default_value = "/etc/ringmaster/config.toml"
         )]
         config: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum BriefCommand {
+    /// Ask the running service for a run of a brief now (for testing one).
+    /// Run it where the service runs (e.g. `docker compose exec ringmaster
+    /// ringmaster brief run morning`): it goes through the service's
+    /// database in `server.data_dir`, and the reply arrives on ntfy.
+    Run {
+        /// The brief's `name`.
+        name: String,
+        #[arg(
+            long,
+            env = "RINGMASTER_CONFIG",
+            default_value = "/etc/ringmaster/config.toml"
+        )]
+        config: PathBuf,
+        /// How long to wait for the service to pick it up (its loop looks
+        /// at least every 30 s); after that the request is withdrawn.
+        #[arg(long, default_value_t = 45)]
+        wait_secs: u64,
     },
 }
 
@@ -229,6 +256,42 @@ async fn run(cli: Cli) -> ExitCode {
                 }
             }
         }
+        Command::Brief {
+            command:
+                BriefCommand::Run {
+                    name,
+                    config,
+                    wait_secs,
+                },
+        } => {
+            let config = match ringmaster::config::Config::load(&config) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("invalid config: {e:#}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match ringmaster::brief::request(&config, &name, Duration::from_secs(wait_secs)).await {
+                Ok(ringmaster::brief::Requested::Queued { job }) => {
+                    println!("brief {name:?} queued as job {job}; the reply goes to ntfy");
+                    ExitCode::SUCCESS
+                }
+                Ok(ringmaster::brief::Requested::Refused(why)) => {
+                    eprintln!("the service did not run brief {name:?}: {why}");
+                    ExitCode::FAILURE
+                }
+                Ok(ringmaster::brief::Requested::NotPickedUp) => {
+                    eprintln!(
+                        "the service did not pick up brief {name:?} within {wait_secs} s (is it running, with this data_dir?); request withdrawn"
+                    );
+                    ExitCode::FAILURE
+                }
+                Err(e) => {
+                    eprintln!("{e:#}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Command::CheckConfig { config } => match ringmaster::config::Config::load(&config) {
             Ok(c) if !c.mcp_warnings.is_empty() => {
                 // `serve` would start without these servers; flag them here.
@@ -362,6 +425,21 @@ async fn run(cli: Cli) -> ExitCode {
                         sc.max_pending,
                         sc.max_ahead_days,
                         sc.max_late_secs
+                    );
+                }
+                for b in &c.valid_briefs {
+                    println!(
+                        "  brief {}: {} as profile {}{}; read_tools: {}; skipped when {} s late",
+                        b.name,
+                        b.describe(),
+                        b.profile,
+                        if b.enabled { "" } else { " (disabled)" },
+                        if b.read_tools_globs.is_empty() {
+                            "none (read-only hinted tools only)".to_string()
+                        } else {
+                            b.read_tools_globs.join(", ")
+                        },
+                        b.max_late_secs
                     );
                 }
                 let s = &c.reply.speech;

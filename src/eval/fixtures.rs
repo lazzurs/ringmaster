@@ -109,6 +109,7 @@ impl ToolFixture {
             name: self.name.clone(),
             description: self.description.clone(),
             input_schema: self.input_schema.clone(),
+            read_only: false,
         }
     }
 }
