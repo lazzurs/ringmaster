@@ -198,6 +198,7 @@ async fn secrets_stay_out_of_logs() {
         data_dir: dir.path().to_path_buf(),
         health: health.clone(),
         decoder: Decoder::new(&config.stt, health.blocking.clone()),
+        relays: Default::default(),
     });
     let app = router(Arc::new(AppState {
         config: config.clone(),

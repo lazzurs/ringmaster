@@ -46,18 +46,20 @@ pub struct Worker {
     pub data_dir: PathBuf,
     pub health: Arc<Health>,
     pub decoder: Decoder,
+    /// The relay profiles' transports (`src/relay/`).
+    pub relays: Arc<crate::relay::Relays>,
 }
 
 /// A final reply that may also be spoken (`[reply.speech]`), once the job
 /// is done and its notification sent.
-struct ToSpeak {
+pub(crate) struct ToSpeak {
     /// The profile the reply was made under (a follow-up's is its
     /// conversation's).
-    profile: String,
-    text: String,
+    pub(crate) profile: String,
+    pub(crate) text: String,
 }
 
-enum JobError {
+pub(crate) enum JobError {
     Transient(String),
     Permanent(String),
 }
@@ -589,9 +591,18 @@ impl Worker {
                 "panicked"
             }
         };
-        // A follow-up waiting for its conversation comes back in a moment;
-        // its polls are not job outcomes.
+        // A follow-up waiting for its conversation, or a relay waiting for
+        // replies, comes back in a moment; its polls are not job outcomes.
+        // A relay's replies passed on this time are still spoken.
         if outcome == "waiting" {
+            if let Some(reply) = to_speak
+                && let Err(panic) = AssertUnwindSafe(self.speak(&job, reply))
+                    .catch_unwind()
+                    .await
+            {
+                let msg = panic_message(panic.as_ref());
+                tracing::error!(error = %msg, "speaking the reply panicked");
+            }
             return;
         }
         metrics::counter!("ringmaster_jobs_total", "outcome" => outcome).increment(1);
@@ -600,7 +611,7 @@ impl Worker {
         // After the job is finished and the ntfy reply sent; outside the
         // attempt deadline (a slow speaker never makes a done job retry),
         // bounded by `reply.speech.timeout_secs`.
-        if let Some(reply) = to_speak.filter(|_| outcome == "done")
+        if let Some(reply) = to_speak.filter(|_| matches!(outcome, "done" | "relayed"))
             && let Err(panic) = AssertUnwindSafe(self.speak(&job, reply))
                 .catch_unwind()
                 .await
@@ -680,7 +691,7 @@ impl Worker {
         }
     }
 
-    fn max_age(&self, job: &Job) -> i64 {
+    pub(crate) fn max_age(&self, job: &Job) -> i64 {
         let max_age = self
             .config
             .profiles
@@ -767,6 +778,11 @@ impl Worker {
             });
             return Ok("done");
         }
+        // A relay that has started (asked for approval, posted, watching
+        // the thread) goes on from where it was; its own limits apply.
+        if let Some(state) = job.relay.clone() {
+            return self.relay_resume(job, state, to_speak).await;
+        }
         let age = now() - Self::origin(job);
         // Before the transcript, a keyword may still switch the job to a
         // profile that may run later; checked again once it is routed.
@@ -831,6 +847,12 @@ impl Worker {
             ));
         }
         let job: &Job = job;
+
+        // A relay profile forwards the transcript instead of running the
+        // agent (`src/relay/`); it never continues an agent conversation.
+        if self.relays.get(&job.profile).is_some() {
+            return self.relay_start(job, &text).await;
+        }
 
         let req = Request {
             transcript: &text,
@@ -1228,6 +1250,17 @@ impl Worker {
             .profiles
             .get(profile)
             .is_some_and(|p| p.require.is_some());
+        // A relay that never got its message out: as the capture
+        // guarantee, every word, so nothing is lost.
+        let unsent = self
+            .config
+            .profiles
+            .get(profile)
+            .is_some_and(|p| p.is_relay())
+            && saved
+                .as_ref()
+                .and_then(|j| j.relay.as_ref())
+                .is_none_or(|r| r.post.is_none());
         let routed = keyword_note(profile, keyword);
         let said = job
             .transcript
@@ -1239,6 +1272,24 @@ impl Worker {
             .and_then(|j| j.agent_state.as_ref())
             .and_then(|s| s.capture.as_ref())
             .is_some_and(|c| c.is_saved());
+        if unsent {
+            let said = said
+                .and_then(crate::relay::transcript_text)
+                .map(|t| format!("\n\nYou said: \"{t}\""))
+                .unwrap_or_default();
+            metrics::counter!("ringmaster_relay_posts_total", "profile" => profile.clone(), "outcome" => "failed")
+                .increment(1);
+            self.notify(Notification {
+                title: "Ringmaster: not sent".into(),
+                body: format!(
+                    "Not sent to Slack: {}.{said}{routed}",
+                    crate::agent::truncate(error.trim().trim_end_matches('.'), 400)
+                ),
+                kind: Kind::Error,
+            })
+            .await;
+            return;
+        }
         if guaranteed && !captured {
             // The capture guarantee: say plainly that nothing was saved,
             // with every word the user said, so it can be recovered.
@@ -1267,7 +1318,7 @@ impl Worker {
         .await;
     }
 
-    async fn finish(&self, job: &Job, status: JobStatus, text: &str, kind: Kind) {
+    pub(crate) async fn finish(&self, job: &Job, status: JobStatus, text: &str, kind: Kind) {
         if let Err(e) = self
             .db
             .finish_job(job.id, status, Some(text.to_string()), None)
@@ -1299,7 +1350,7 @@ impl Worker {
         .await;
     }
 
-    async fn notify(&self, mut n: Notification) {
+    pub(crate) async fn notify(&self, mut n: Notification) {
         // Defence in depth: notifications never carry code words.
         let codes = self.agent.codes();
         n.title = codes.scrub(&n.title);
@@ -1309,7 +1360,7 @@ impl Worker {
         }
     }
 
-    async fn audit(&self, job: &Job, kind: &str, detail: serde_json::Value) {
+    pub(crate) async fn audit(&self, job: &Job, kind: &str, detail: serde_json::Value) {
         if let Err(e) = self
             .db
             .audit(Some(job.id), Some(&job.delivery_id), kind, detail)
@@ -1354,7 +1405,7 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 
 /// Ringmaster's note at the end of a notification when a keyword chose
 /// the profile, so a wrong route is obvious.
-fn keyword_note(profile: &str, keyword: Option<&str>) -> String {
+pub(crate) fn keyword_note(profile: &str, keyword: Option<&str>) -> String {
     match keyword {
         Some(k) => format!("\n\n(Ran as {profile}: you said \"{k}\".)"),
         None => String::new(),

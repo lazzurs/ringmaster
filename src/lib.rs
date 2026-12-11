@@ -23,6 +23,7 @@ pub mod keywords;
 pub mod llm;
 pub mod notify;
 pub mod policy;
+pub mod relay;
 pub mod schedule;
 pub mod signature;
 pub mod speech;
@@ -153,6 +154,10 @@ pub async fn serve(config_path: &Path) -> Result<()> {
             .with_judge(judge)
             .with_auth_codes(codes.clone()),
     );
+    let (relays, relay_warnings) = relay::Relays::from_config(&config, config::secret_from_env)?;
+    for w in &relay_warnings {
+        tracing::warn!("{w}");
+    }
     let wake = Arc::new(Notify::new());
     let worker = Arc::new(Worker {
         config: config.clone(),
@@ -164,6 +169,7 @@ pub async fn serve(config_path: &Path) -> Result<()> {
         data_dir: data_dir.clone(),
         health: health.clone(),
         decoder: Decoder::new(&config.stt, health.blocking.clone()),
+        relays: Arc::new(relays),
     });
     let watchdog =
         Arc::new(Watchdog::new(health.clone(), db.clone(), alerter).with_metrics(metrics.clone()));

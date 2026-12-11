@@ -40,6 +40,8 @@ use ringmaster::tools::{DiscoveredTool, McpBackend, ToolBackend, ToolError, Tool
 use ringmaster::worker::Worker;
 
 const SECRET: &str = "0123456789abcdef0123456789abcdef-test";
+/// An invented Slack bot token for the fake Slack.
+const SLACK_TOKEN: &str = "test-slack-bot-token-not-real";
 const TONE: &[u8] = include_bytes!("fixtures/tone-1s.m4a");
 /// Spoken codes the harness reads "from the environment".
 const CODE_ENV: &[(&str, &str)] = &[
@@ -503,6 +505,13 @@ async fn harness_decoder(
         data_dir: dir.path().to_path_buf(),
         health: health.clone(),
         decoder: make_decoder(&config, &health),
+        // Relay profiles get an invented token; their api_base_url points
+        // at the test's fake Slack.
+        relays: Arc::new(
+            ringmaster::relay::Relays::from_config(&config, |_| Ok(Some(SLACK_TOKEN.into())))
+                .unwrap()
+                .0,
+        ),
     });
     let watchdog = Arc::new(Watchdog::new(
         health.clone(),
@@ -7535,4 +7544,572 @@ async fn a_keyword_routed_job_goes_by_its_new_profiles_max_age() {
     let (status, error) = job_row(&h, 2);
     assert_eq!(status, "failed");
     assert!(error.unwrap().contains("too old"));
+}
+
+// ------------------------------------------------------------- relays
+
+/// The member id of the agent the relay talks to (invented).
+const DOT: &str = "U0123456789";
+/// Ringmaster's own bot user (invented).
+const BOT: &str = "U0BOT000001";
+
+/// A fake Slack Web API: `chat.postMessage` appends to the thread it names
+/// (or starts one) and answers with a fresh `ts`; `conversations.replies`
+/// returns the thread. Tests add replies with `reply`, and can make the
+/// next answers fail with `fail_next`.
+#[derive(Clone, Default)]
+struct FakeSlack {
+    /// Every request: method path, query or body, Authorization header.
+    seen: Arc<Mutex<Vec<Value>>>,
+    /// All messages, each with its `thread_ts`.
+    messages: Arc<Mutex<Vec<Value>>>,
+    /// Scripted answers used before the normal ones, per method.
+    fail: Arc<Mutex<Vec<(&'static str, ResponseTemplate)>>>,
+    seq: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl FakeSlack {
+    /// A `ts` just after now, increasing.
+    fn next_ts(&self) -> String {
+        let n = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let ms = jiff::Timestamp::now().as_millisecond();
+        format!(
+            "{}.{:06}",
+            ms / 1000,
+            (ms % 1000) * 1000 + (n % 1000) as i64
+        )
+    }
+
+    fn reply(&self, thread: &str, user: &str, text: &str) -> String {
+        let ts = self.next_ts();
+        self.messages.lock().unwrap().push(
+            json!({"type": "message", "user": user, "text": text, "ts": ts, "thread_ts": thread}),
+        );
+        ts
+    }
+
+    fn fail_next(&self, method: &'static str, r: ResponseTemplate) {
+        self.fail.lock().unwrap().push((method, r));
+    }
+
+    fn posts(&self) -> Vec<Value> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["method"] == "chat.postMessage")
+            .cloned()
+            .collect()
+    }
+
+    fn reads(&self) -> Vec<Value> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["method"] == "conversations.replies")
+            .cloned()
+            .collect()
+    }
+}
+
+impl Respond for FakeSlack {
+    fn respond(&self, req: &MockRequest) -> ResponseTemplate {
+        let method = req.url.path().rsplit('/').next().unwrap_or("").to_string();
+        let query: serde_json::Map<String, Value> = req
+            .url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), json!(v.into_owned())))
+            .collect();
+        let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+        self.seen.lock().unwrap().push(json!({
+            "method": method,
+            "query": query,
+            "body": body,
+            "auth": req.headers.get("authorization").and_then(|v| v.to_str().ok()),
+        }));
+        {
+            let mut fail = self.fail.lock().unwrap();
+            if let Some(i) = fail.iter().position(|(m, _)| *m == method) {
+                return fail.remove(i).1;
+            }
+        }
+        match method.as_str() {
+            "chat.postMessage" => {
+                let ts = self.next_ts();
+                let thread = body["thread_ts"].as_str().unwrap_or(&ts).to_string();
+                self.messages.lock().unwrap().push(json!({
+                    "type": "message", "user": BOT, "bot_id": "B0BOT000001",
+                    "text": body["text"], "ts": ts, "thread_ts": thread,
+                }));
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "ok": true, "channel": body["channel"], "ts": ts,
+                }))
+            }
+            "conversations.replies" => {
+                let thread = query["ts"].as_str().unwrap_or_default().to_string();
+                let messages: Vec<Value> = self
+                    .messages
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|m| m["thread_ts"] == thread.as_str())
+                    .cloned()
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "ok": true, "messages": messages, "has_more": false,
+                }))
+            }
+            _ => ResponseTemplate::new(200)
+                .set_body_json(json!({"ok": false, "error": "unknown_method"})),
+        }
+    }
+}
+
+async fn fake_slack() -> (MockServer, FakeSlack) {
+    let server = MockServer::start().await;
+    let slack = FakeSlack::default();
+    Mock::given(path_regex(r"^/api/[a-zA-Z.]+$"))
+        .respond_with(slack.clone())
+        .mount(&server)
+        .await;
+    (server, slack)
+}
+
+/// The test config plus a relay profile chosen by saying "sage" on the
+/// command gesture. `relay_extra` goes into the relay table; `agent` into
+/// `[agent]`; `extra` at the end.
+fn relay_config(slack: &MockServer, relay_extra: &str, agent: &str, extra: &str) -> String {
+    format!(
+        "{}\n[profiles.assistant]\ntriggers = []\nkeywords = [\"sage\"]\n\
+         keyword_gestures = [\"double-click-hold\"]\n\
+         relay = {{ kind = \"slack\", channel = \"C0123456789\", mention = \"{DOT}\", \
+         token_env = \"SLACK_BOT_TOKEN\", api_base_url = \"{}/api\"{relay_extra} }}\n{extra}\n",
+        config_agent(agent),
+        slack.uri()
+    )
+}
+
+struct RelayHarness {
+    h: Harness,
+    slack: FakeSlack,
+    _server: MockServer,
+}
+
+async fn relay_harness(relay_extra: &str, agent: &str, extra: &str) -> RelayHarness {
+    let (server, slack) = fake_slack().await;
+    let h = harness_config(
+        &relay_config(&server, relay_extra, agent, extra),
+        vec![],
+        None,
+        |home| vec![home],
+    )
+    .await;
+    RelayHarness {
+        h,
+        slack,
+        _server: server,
+    }
+}
+
+fn relay_state(h: &Harness, id: i64) -> Value {
+    let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+    let s: Option<String> = conn
+        .query_row("SELECT relay_state FROM jobs WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    s.map(|s| serde_json::from_str(&s).unwrap())
+        .unwrap_or(Value::Null)
+}
+
+fn next_attempt(h: &Harness, id: i64) -> i64 {
+    let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+    conn.query_row(
+        "SELECT next_attempt_at FROM jobs WHERE id = ?1",
+        [id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// Make job `id`'s next look (or retry) due now.
+fn due_now(h: &Harness, id: i64) {
+    let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+    conn.execute("UPDATE jobs SET next_attempt_at = 0 WHERE id = ?1", [id])
+        .unwrap();
+}
+
+/// End job `id`'s watch now: its next look is the last.
+fn watch_over(h: &Harness, id: i64) {
+    let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+    conn.execute(
+        "UPDATE jobs SET next_attempt_at = 0, \
+         relay_state = json_set(relay_state, '$.watch_until', 0) WHERE id = ?1",
+        [id],
+    )
+    .unwrap();
+}
+
+/// Look at job `id`'s thread now.
+async fn look(h: &Harness, id: i64) {
+    due_now(h, id);
+    tick(h).await;
+}
+
+#[tokio::test]
+async fn relay_posts_what_was_said_and_passes_on_every_reply() {
+    let r = relay_harness("", "", "").await;
+    let h = &r.h;
+    queue_command(h, "rec-1", "Sage, what is the capital of Portugal?").await;
+    tick(h).await;
+
+    // Posted once, as heard, with the mention first and the bot token; no
+    // model was asked.
+    let posts = r.slack.posts();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert_eq!(posts[0]["body"]["channel"], "C0123456789");
+    assert_eq!(
+        posts[0]["body"]["text"],
+        format!("<@{DOT}> Sage, what is the capital of Portugal?")
+    );
+    assert!(posts[0]["body"].get("thread_ts").is_none());
+    assert_eq!(posts[0]["auth"], format!("Bearer {SLACK_TOKEN}"));
+    assert!(h.claude_seen.lock().unwrap().is_empty());
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].title, "Ringmaster: sent");
+    assert_eq!(notes[0].kind, Kind::Info);
+    assert!(
+        notes[0]
+            .body
+            .contains("You said: \"Sage, what is the capital of Portugal?\"")
+    );
+    assert!(
+        notes[0]
+            .body
+            .contains("(Ran as assistant: you said \"sage\".)")
+    );
+
+    // Waiting takes no slot: the job is back in the queue for its next look.
+    let state = relay_state(h, 1);
+    assert_eq!(state["stage"], "watching");
+    let thread = state["thread"].as_str().unwrap().to_string();
+    assert_eq!(job_row(h, 1).0, "queued");
+    assert!(next_attempt(h, 1) > now());
+
+    // An acknowledgement, someone else's message, then the answer.
+    r.slack.reply(&thread, DOT, "On it, one moment.");
+    r.slack.reply(&thread, "U0SOMEONE01", "I am curious too");
+    look(h, 1).await; // seen once
+    assert!(h.notes.take().is_empty());
+    look(h, 1).await; // unchanged: passed on
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].title, "Ringmaster: assistant");
+    assert_eq!(notes[0].body, "On it, one moment.");
+    assert_eq!(notes[0].kind, Kind::Result);
+    let reads = r.slack.reads();
+    assert_eq!(reads[0]["query"]["channel"], "C0123456789");
+    assert_eq!(reads[0]["query"]["ts"], thread.as_str());
+
+    r.slack.reply(
+        &thread,
+        DOT,
+        "Lisbon. See <https://example.com/lisbon|this page>.",
+    );
+    watch_over(h, 1);
+    tick(h).await; // the last look passes on what it finds
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(
+        notes[0].body,
+        "Lisbon. See this page (https://example.com/lisbon)."
+    );
+    let (status, _) = job_row(h, 1);
+    assert_eq!(status, "done");
+    let job = h.db.get_job(1).await.unwrap().unwrap();
+    assert_eq!(job.relay.unwrap().replies, 2);
+    assert_eq!(audit_of(h, "relay_reply").await.len(), 2);
+    // The token is nowhere in the database.
+    assert!(!database_dump(h).contains(SLACK_TOKEN));
+}
+
+#[tokio::test]
+async fn relay_without_a_reply_says_so_and_alerts_after_a_run() {
+    let r = relay_harness(", alert_after_unanswered = 2", "", "").await;
+    let h = &r.h;
+    for (id, rec) in [(1, "rec-1"), (2, "rec-2")] {
+        queue_command(h, rec, "Sage, are you there?").await;
+        tick(h).await;
+        let thread = relay_state(h, id)["thread"].as_str().unwrap().to_string();
+        r.slack.reply(&thread, "U0SOMEONE01", "not the agent");
+        h.notes.take();
+        watch_over(h, id);
+        tick(h).await;
+        let notes = h.notes.take();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].title, "Ringmaster: no reply");
+        assert!(
+            notes[0].body.contains("Check the thread in Slack"),
+            "{}",
+            notes[0].body
+        );
+        assert!(
+            notes[0].body.contains("1 other message(s)"),
+            "{}",
+            notes[0].body
+        );
+        assert!(notes[0].body.contains("You said: \"Sage, are you there?\""));
+        assert_eq!(job_row(h, id).0, "done");
+        if id == 1 {
+            h.watchdog.check(now()).await;
+            assert!(alerts(h).is_empty());
+        }
+    }
+    h.health.beat_worker(now());
+    h.watchdog.check(now()).await;
+    let a = alerts(h);
+    assert_eq!(a.len(), 1, "{a:?}");
+    assert!(a[0].title.contains("relays unanswered"), "{}", a[0].title);
+    assert!(a[0].body.contains("assistant: 2 in a row"), "{}", a[0].body);
+    assert!(!a[0].body.contains("are you there"));
+}
+
+#[tokio::test]
+async fn relay_slack_errors_fail_the_job_with_every_word_said() {
+    let r = relay_harness("", "", "").await;
+    let h = &r.h;
+    r.slack.fail_next(
+        "chat.postMessage",
+        ResponseTemplate::new(200).set_body_json(json!({"ok": false, "error": "not_in_channel"})),
+    );
+    queue_command(h, "rec-1", "Sage, a long question that must not be lost").await;
+    tick(h).await;
+    let (status, error) = job_row(h, 1);
+    assert_eq!(status, "failed");
+    assert!(error.unwrap().contains("not_in_channel"));
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].title, "Ringmaster: not sent");
+    assert!(notes[0].body.contains("/invite"), "{}", notes[0].body);
+    assert!(
+        notes[0]
+            .body
+            .contains("You said: \"Sage, a long question that must not be lost\"")
+    );
+
+    // Server trouble is retried a bounded number of times.
+    for _ in 0..4 {
+        r.slack
+            .fail_next("chat.postMessage", ResponseTemplate::new(503));
+    }
+    queue_command(h, "rec-2", "Sage, try again").await;
+    tick(h).await;
+    assert_eq!(job_row(h, 2).0, "queued");
+    for _ in 0..3 {
+        due_now(h, 2);
+        tick(h).await;
+    }
+    let (status, error) = job_row(h, 2);
+    assert_eq!(status, "failed");
+    assert!(error.unwrap().contains("gave up after 4 tries"));
+    assert_eq!(r.slack.posts().len(), 5);
+    let notes = h.notes.take();
+    let last = notes.last().unwrap();
+    assert_eq!(last.title, "Ringmaster: not sent");
+    assert!(last.body.contains("You said: \"Sage, try again\""));
+}
+
+#[tokio::test]
+async fn relay_respects_rate_limits_and_ends_on_unreadable_threads() {
+    let r = relay_harness("", "", "").await;
+    let h = &r.h;
+    queue_command(h, "rec-1", "Sage, hello").await;
+    tick(h).await;
+    r.slack.fail_next(
+        "conversations.replies",
+        ResponseTemplate::new(429).insert_header("retry-after", "40"),
+    );
+    look(h, 1).await;
+    assert_eq!(job_row(h, 1).0, "queued");
+    assert!(next_attempt(h, 1) >= now() + 38, "{}", next_attempt(h, 1));
+    // A missing scope will not fix itself: the watch ends with a notice.
+    r.slack.fail_next(
+        "conversations.replies",
+        ResponseTemplate::new(200).set_body_json(
+            json!({"ok": false, "error": "missing_scope", "needed": "groups:history"}),
+        ),
+    );
+    h.notes.take();
+    look(h, 1).await;
+    assert_eq!(job_row(h, 1).0, "done");
+    let notes = h.notes.take();
+    assert_eq!(notes[0].title, "Ringmaster: replies unreadable");
+    assert!(
+        notes[0].body.contains("groups:history"),
+        "{}",
+        notes[0].body
+    );
+}
+
+#[tokio::test]
+async fn relay_follow_up_posts_in_the_same_thread_and_takes_over() {
+    let r = relay_harness(
+        "",
+        "worker_concurrency = 1\n[agent.follow_up]\nenabled = true\nwindow_secs = 180",
+        "",
+    )
+    .await;
+    let h = &r.h;
+    queue_command(h, "rec-1", "Sage, what is the capital of Portugal?").await;
+    tick(h).await;
+    let thread = relay_state(h, 1)["thread"].as_str().unwrap().to_string();
+    r.slack.reply(&thread, DOT, "Lisbon.");
+    look(h, 1).await;
+    look(h, 1).await;
+    assert_eq!(h.notes.take().len(), 2); // sent, Lisbon
+
+    queue_command(h, "rec-2", "Sage, and of Spain?").await;
+    tick(h).await; // job 2 posts in the thread (job 1 is not due)
+    let posts = r.slack.posts();
+    assert_eq!(posts.len(), 2);
+    assert_eq!(posts[1]["body"]["thread_ts"], thread.as_str());
+    assert_eq!(
+        posts[1]["body"]["text"],
+        format!("<@{DOT}> Sage, and of Spain?")
+    );
+    let second = relay_state(h, 2);
+    assert_eq!(second["thread"], thread.as_str());
+    assert_eq!(second["place"], 1);
+    let notes = h.notes.take();
+    assert!(notes[0].body.contains("in the same thread"), "{notes:?}");
+
+    // The answer to the follow-up is passed on once, by the follow-up's job;
+    // the first job hands over.
+    r.slack.reply(&thread, DOT, "Madrid.");
+    look(h, 1).await;
+    assert_eq!(job_row(h, 1).0, "done");
+    assert!(
+        h.db.get_job(1)
+            .await
+            .unwrap()
+            .unwrap()
+            .agent_state
+            .is_none()
+    );
+    look(h, 2).await;
+    look(h, 2).await;
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].body, "Madrid.");
+
+    // "new request" starts a new thread.
+    queue_command(h, "rec-3", "New request. Sage, what time is it?").await;
+    tick(h).await;
+    let posts = r.slack.posts();
+    assert!(posts[2]["body"].get("thread_ts").is_none(), "{posts:?}");
+}
+
+#[tokio::test]
+async fn relay_confirm_asks_before_posting() {
+    let r = relay_harness(", confirm = true", "", "").await;
+    let h = &r.h;
+    queue_command(h, "rec-1", "Sage, book the usual table").await;
+    tick(h).await;
+    assert!(r.slack.posts().is_empty());
+    let notes = h.notes.take();
+    assert_eq!(notes[0].title, "Ringmaster: send?");
+    assert!(
+        notes[0]
+            .body
+            .contains("Send to Slack (assistant): \"Sage, book the usual table\"")
+    );
+    assert_eq!(job_row(h, 1).0, "awaiting_confirmation");
+    let (status, _) = send(
+        h,
+        Request::post(button(&notes[0], true))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert!(status.is_success());
+    tick(h).await;
+    assert_eq!(r.slack.posts().len(), 1);
+    assert_eq!(relay_state(h, 1)["stage"], "watching");
+
+    // Denied: nothing is sent, and the words come back.
+    queue_command(h, "rec-2", "Sage, never mind").await;
+    tick(h).await;
+    let notes = h.notes.take();
+    let ask = notes
+        .iter()
+        .find(|n| n.title == "Ringmaster: send?")
+        .unwrap();
+    send(
+        h,
+        Request::post(button(ask, false))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    tick(h).await;
+    assert_eq!(r.slack.posts().len(), 1);
+    let notes = h.notes.take();
+    let last = notes.last().unwrap();
+    assert!(
+        last.body.starts_with("Not sent to Slack: you declined."),
+        "{}",
+        last.body
+    );
+    assert!(last.body.contains("You said: \"Sage, never mind\""));
+}
+
+#[tokio::test]
+async fn relay_replies_are_spoken_when_the_profile_is_listed() {
+    let (server, slack) = fake_slack().await;
+    let config = relay_config(
+        &server,
+        "",
+        "",
+        "[reply.speech]\nenabled = true\ntts_entity = \"tts.example\"\n\
+         media_player = \"media_player.kitchen\"\nwhen_entity = \"person.me\"\n\
+         profiles = [\"assistant\"]\n",
+    );
+    let s = speech_harness(&config, vec![]).await;
+    let h = &s.h;
+    queue_command(h, "rec-1", "Sage, how warm is it?").await;
+    tick(h).await;
+    let thread = relay_state(h, 1)["thread"].as_str().unwrap().to_string();
+    slack.reply(&thread, DOT, "Twenty degrees.");
+    watch_over(h, 1);
+    tick(h).await;
+    assert!(
+        ha_calls(&s).contains(&spoke("Twenty degrees.")),
+        "{:?}",
+        ha_calls(&s)
+    );
+}
+
+#[tokio::test]
+async fn relay_watch_survives_a_crash_mid_look() {
+    let r = relay_harness("", "", "").await;
+    let h = &r.h;
+    queue_command(h, "rec-1", "Sage, still there after a restart?").await;
+    tick(h).await;
+    let thread = relay_state(h, 1)["thread"].as_str().unwrap().to_string();
+    r.slack.reply(&thread, DOT, "Yes.");
+    // The process died during a look: the job is left `running`.
+    {
+        let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+        conn.execute("UPDATE jobs SET status = 'running' WHERE id = 1", [])
+            .unwrap();
+    }
+    watch_over(h, 1);
+    tick(h).await; // housekeeping requeues it; it is looked at again
+    tick(h).await;
+    let notes = h.notes.take();
+    assert!(notes.iter().any(|n| n.body == "Yes."), "{notes:?}");
+    assert_eq!(job_row(h, 1).0, "done");
+    assert_eq!(r.slack.posts().len(), 1);
 }

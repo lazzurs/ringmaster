@@ -94,6 +94,12 @@ impl Brief {
                 b.profile
             );
         }
+        if profile.is_relay() {
+            bail!(
+                "profile {:?} is a relay (it runs no model); a brief cannot use it",
+                b.profile
+            );
+        }
         let prompt = b.prompt.trim();
         if prompt.is_empty() {
             bail!("prompt is empty");

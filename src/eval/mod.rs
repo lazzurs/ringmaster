@@ -123,6 +123,7 @@ impl ModelSpec {
             job_max_age_secs: None,
             approval_mode: None,
             require: None,
+            relay: None,
         };
         let choice = config
             .profile_llm(Some(&profile))

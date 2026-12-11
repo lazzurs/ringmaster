@@ -308,8 +308,33 @@ async fn run(cli: Cli) -> ExitCode {
                     c.tool_policies.len()
                 );
                 for (name, p) in &c.profiles {
+                    if let Some(r) = &p.relay {
+                        let ringmaster::config::RelayConfig::Slack(s) = r;
+                        // check-config may run where the secrets are not;
+                        // `serve` warns when the token is missing.
+                        let token = match ringmaster::config::secret_from_env(r.token_env()) {
+                            Ok(Some(_)) => "set",
+                            Ok(None) => "not set here",
+                            Err(_) => "unreadable here",
+                        };
+                        println!(
+                            "  profile {name}: relay to Slack channel {} mentioning {} (token from {}: {token}); replies watched for {} s{}",
+                            s.channel,
+                            s.mention,
+                            r.token_env(),
+                            r.await_reply_secs(),
+                            if r.confirm() {
+                                "; asks Approve/Deny first"
+                            } else {
+                                ""
+                            }
+                        );
+                    }
                     // Validated by load(), so this resolves.
-                    if let Ok(choice) = c.profile_llm(Some(p)) {
+                    if let Some(choice) = (!p.is_relay())
+                        .then(|| c.profile_llm(Some(p)).ok())
+                        .flatten()
+                    {
                         let s = c.provider_settings(choice.provider);
                         println!(
                             "  profile {name}: {} {} at {}{}",

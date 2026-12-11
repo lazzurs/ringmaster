@@ -550,6 +550,25 @@ you do not have, say so instead of improvising. Reply with what changed,
 e.g. "Moved 'Book dentist' to Done."
 """
 
+# Relay (none by default): forward what you said, as heard, to an AI agent
+# in a Slack channel (e.g. an OpenAI ChatGPT agent added to your workspace)
+# instead of running the agent here, and pass its thread replies back on
+# ntfy (and the speaker if the profile is in [reply.speech] profiles). The
+# agent's name as a keyword sends every recording that says it to Slack and
+# the agent's vendor: avoid a common word or a person's name, and add the
+# name to [stt] vocabulary. Setup (Slack app with chat:write and
+# groups:history, private channel, one-time instruction to the agent, ids):
+# docs/slack-relay.md. The token comes from the environment (token_env, or
+# <NAME>_FILE). A relay profile takes no system_prompt, tools, provider,
+# model, effort, max_iterations, approval_mode or require.
+# [profiles.assistant]
+# triggers = []
+# keywords = ["sage"]                        # the agent's name
+# keyword_gestures = ["double-click-hold"]
+# relay = { kind = "slack", channel = "C0123456789", mention = "U0123456789", token_env = "SLACK_BOT_TOKEN", await_reply_secs = 300 }
+# # More relay options (inside the braces): confirm = true (Approve/Deny
+# # before each post), alert_after_unanswered = 3 (0 = never).
+
 # For [[briefs]]: not selectable from the ring (no triggers, no keywords),
 # read tools only. (A profile without triggers can still be chosen by voice
 # if it has keywords and keyword_gestures; a brief's profile should not.)
