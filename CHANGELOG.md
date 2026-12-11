@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.20](https://github.com/lazzurs/ringmaster/compare/v0.1.19...v0.1.20) (2026-12-11)
+
+
+### Features
+
+* LLM endpoint failover per profile ([#62](https://github.com/lazzurs/ringmaster/issues/62)) ([19a9126](https://github.com/lazzurs/ringmaster/commit/19a912657375965fa94f78e2e6e5d1599c076582))
+
 ## [0.1.19](https://github.com/lazzurs/ringmaster/compare/v0.1.18...v0.1.19) (2026-12-11)
 
 
