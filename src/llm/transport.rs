@@ -25,6 +25,8 @@ pub struct Transport {
     max_retries: u32,
     /// Upper bound for a single back-off sleep.
     max_backoff: Duration,
+    /// Per-request timeout (kept to rebuild the client).
+    timeout: Duration,
 }
 
 impl Transport {
@@ -35,21 +37,23 @@ impl Transport {
     /// A transport for a service that is not an LLM provider (the approval
     /// classifier); `label` is its `provider` label on metrics and logs.
     pub fn named(label: &'static str, timeout: Duration, max_retries: u32) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(timeout)
-            .user_agent(concat!("ringmaster/", env!("CARGO_PKG_VERSION")))
-            // API endpoints do not redirect. Following one would replay the
-            // key headers (`x-api-key` survives even a cross-host redirect)
-            // to wherever it points.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
         Ok(Self {
-            http,
+            http: client(
+                timeout,
+                Duration::from_secs(crate::config::LLM_CONNECT_TIMEOUT_SECS),
+            )?,
             label,
             max_retries,
             max_backoff: Duration::from_secs(60),
+            timeout,
         })
+    }
+
+    /// The same transport with another connect timeout (a failover chain's
+    /// endpoints fail over after a few seconds when a machine is off).
+    pub fn with_connect_timeout(mut self, connect: Duration) -> Result<Self> {
+        self.http = client(self.timeout, connect)?;
+        Ok(self)
     }
 
     pub fn with_max_backoff(mut self, d: Duration) -> Self {
@@ -183,6 +187,18 @@ impl Transport {
             Err(Failure::Transient(retry_after, detail))
         }
     }
+}
+
+fn client(timeout: Duration, connect: Duration) -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .connect_timeout(connect)
+        .timeout(timeout)
+        .user_agent(concat!("ringmaster/", env!("CARGO_PKG_VERSION")))
+        // API endpoints do not redirect. Following one would replay the
+        // key headers (`x-api-key` survives even a cross-host redirect)
+        // to wherever it points.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
 }
 
 /// `text` with the sensitive values of `headers` redacted.

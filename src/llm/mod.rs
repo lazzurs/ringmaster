@@ -9,9 +9,10 @@
 
 pub mod anthropic;
 pub mod chat;
+pub mod failover;
 pub mod transport;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -224,27 +225,52 @@ pub trait ChatModel: Send + Sync {
 }
 
 /// One client per provider, built from the config at start-up. Jobs pick
-/// theirs by the provider stored in their state.
+/// theirs by the provider stored in their state. Profiles with a
+/// `failover` also have a [`failover::Chain`] of their own clients.
 #[derive(Clone)]
 pub struct Llms {
     models: BTreeMap<Provider, Arc<dyn ChatModel>>,
+    chains: HashMap<String, Arc<failover::Chain>>,
+    cooldowns: Arc<failover::Cooldowns>,
 }
 
 impl Llms {
     /// `keys`: API keys by provider (missing keys only fail the requests
-    /// that need them).
+    /// that need them). Failover endpoints with their own `api_key_env`
+    /// get no key: use [`Llms::with_endpoint_keys`].
     pub fn new(config: &Config, keys: &BTreeMap<Provider, String>) -> anyhow::Result<Self> {
+        Self::with_endpoint_keys(config, keys, &BTreeMap::new())
+    }
+
+    /// Also `endpoint_keys`: keys of failover endpoints with their own
+    /// `api_key_env`, by variable name (`Secrets::endpoint_keys`).
+    pub fn with_endpoint_keys(
+        config: &Config,
+        keys: &BTreeMap<Provider, String>,
+        endpoint_keys: &BTreeMap<String, String>,
+    ) -> anyhow::Result<Self> {
         let mut models: BTreeMap<Provider, Arc<dyn ChatModel>> = BTreeMap::new();
         for p in Provider::ALL {
             let settings = config.provider_settings(p);
-            let key = keys.get(&p).cloned();
-            let model: Arc<dyn ChatModel> = match p {
-                Provider::Anthropic => Arc::new(anthropic::Anthropic::new(&settings, key)?),
-                _ => Arc::new(chat::ChatCompletions::new(&settings, key)?),
-            };
-            models.insert(p, model);
+            models.insert(p, client(&settings, keys.get(&p).cloned())?);
         }
-        Ok(Self { models })
+        let chains = failover::chains(config, |e| {
+            let key = if e.own_key {
+                e.settings
+                    .api_key_env
+                    .as_ref()
+                    .and_then(|v| endpoint_keys.get(v))
+                    .cloned()
+            } else {
+                keys.get(&e.choice.provider).cloned()
+            };
+            client(&e.settings, key)
+        })?;
+        Ok(Self {
+            models,
+            chains,
+            cooldowns: Arc::new(failover::Cooldowns::new(config.failover_cooldown())),
+        })
     }
 
     /// Replace one provider's client (tests).
@@ -259,6 +285,26 @@ impl Llms {
             .map(|m| m.as_ref())
             .expect("a client for every provider")
     }
+
+    /// The failover chain of `profile`, if it has one.
+    pub fn chain(&self, profile: &str) -> Option<&failover::Chain> {
+        self.chains.get(profile).map(|c| c.as_ref())
+    }
+
+    /// When endpoints that failed may lead again (shared by every chain).
+    pub fn cooldowns(&self) -> &failover::Cooldowns {
+        &self.cooldowns
+    }
+}
+
+fn client(
+    settings: &crate::config::ProviderSettings,
+    key: Option<String>,
+) -> anyhow::Result<Arc<dyn ChatModel>> {
+    Ok(match settings.provider {
+        Provider::Anthropic => Arc::new(anthropic::Anthropic::new(settings, key)?),
+        _ => Arc::new(chat::ChatCompletions::new(settings, key)?),
+    })
 }
 
 /// Parse tool-call arguments given as a JSON string (or, from Ollama, an

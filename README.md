@@ -110,7 +110,8 @@ confirmations, the iteration cap, refusals, the "never run a cut-off tool
 call" rule and the retry rules all behave identically. Each provider's
 adapter stores the conversation in that provider's own message format and
 echoes it back unchanged. A job keeps the provider and model it started
-with, even if the config changes while it waits for a confirmation. Jobs
+with, even if the config changes while it waits for a confirmation (only an
+[LLM failover](#llm-failover) before its first reply can change them). Jobs
 stored by older versions (no provider recorded) resume on Anthropic.
 
 **Privacy.** With every provider except a local Ollama, the transcript of
@@ -292,6 +293,82 @@ about thinking or reasoning, which dropping tools would not fix). The model
 can still answer and say what it could not do, and the reply ends with
 `Unavailable: all tools`.
 
+### LLM failover
+
+A profile's model requests can fail over to other endpoints, like
+`stt.fallback_url` does for transcription: a second machine running the same
+model, and optionally a hosted model as a last resort. For example, captures
+on a local OpenAI-compatible server (llama.cpp's `llama-server`), a slower
+second Mac as backup, and Claude Haiku when both are down:
+
+```toml
+[llm.openai]
+base_url = "http://192.0.2.10:8081"   # the fast Mac
+model = "local-capture"               # llama-server serves whatever it loaded
+
+[profiles.capture]
+provider = "openai"
+failover = [
+  { name = "mac-b", base_url = "http://mac-b.local:8081" },
+  { name = "haiku", provider = "anthropic", model = "claude-haiku-5-5" },
+]
+```
+
+Each entry takes `name` (in logs, metrics and the audit log; default
+`failover-1`, `failover-2`, ...; the profile's own endpoint is `primary`),
+`provider` (default: the profile's), `model` and `effort` (default: the
+profile's for the same provider, otherwise resolved as for a profile that
+picks that provider), `base_url` (default: the provider's) and `api_key_env`
+(default: the provider's variable). Timeouts, `max_tokens` and the other
+connection settings come from `[llm.<provider>]`. `check-config` lists each
+profile's chain and refuses bad entries (names, URLs, models, efforts, an
+entry that is the same provider, model and URL as one before it). Profiles
+without `failover` behave exactly as before. This is not the capture
+guarantee's `require.fallback`, which is a tool call Ringmaster makes when
+the model did not save the note.
+
+* **What fails over**: connection errors, timeouts, 408, 429, 5xx and 529,
+  an unusable response, and errors that belong to the endpoint rather than
+  the request: 401 (key), 402 (credits), 404 (no such model or path there),
+  a 429 quota error, a redirect, a missing key. **Not** a 400 or any other
+  error about the request itself (it would fail the same way everywhere; the
+  [tool fallback](#the-tool-fallback-for-every-provider) still retries a
+  first-request 400 without tools), a 403 (a guardrail or permission block
+  is not an outage), a refusal, a cut-off reply or an empty or malformed
+  reply from the model.
+* **Fast**: every endpoint but the last is tried once (no retries) with a
+  3-second connect timeout (`llm.failover_connect_timeout_secs`), so a Mac
+  that is switched off costs seconds. The last one keeps its provider's
+  `max_retries` and 10-second connect timeout. An endpoint that failed is
+  tried after the others for `llm.failover_cooldown_secs` (60), so later
+  requests do not wait on it; it is still tried, last, and the first answer
+  puts it back in front. Shared by every profile that uses the endpoint.
+* **Per request**: each model request of a job walks the chain. Until the
+  job's first model reply any endpoint may take it, and a different
+  provider, model or effort then becomes the job's for good (its first
+  message is rebuilt in that provider's format; nothing else has been
+  stored). After that, a job only moves between endpoints with its own
+  provider and model: the conversation is stored in that provider's format
+  (tool-call ids, Claude's thinking blocks, reasoning fields) and continuing
+  it elsewhere could fail or lose the model's reasoning. So in the example a
+  capture that started on a Mac continues on the other Mac, never on Haiku;
+  if both Macs go down mid-job, the job is retried with the usual back-off
+  (and its "delayed" notice) until a Mac answers or its max age.
+* **When everything fails**: the request fails as it would without a chain:
+  transient if any endpoint was down (back-off and retry), permanent if
+  every one failed for its own permanent reason. The capture guarantee
+  works as before on top: a permanent failure still runs `require.fallback`.
+* **Observability**: each failure is logged at `warn` (profile, endpoint,
+  error, next endpoint), an answer from anything but the primary at `info`,
+  and a job moving to another provider at `warn`. The audit log gets one
+  `llm_failover` row per failed endpoint, and `llm_response` /
+  `claude_response` carry the `endpoint` that answered.
+  `ringmaster_llm_endpoint_requests_total{profile,endpoint,outcome}`
+  (`ok`, `unavailable`: failed over, `error`: a request error) shows when a
+  profile is running on its failover; labels are names, never URLs.
+* The approval judge and `ringmaster eval` use each provider's own endpoint
+  and have no failover.
+
 ## Configuration
 
 `config.toml` (path from `--config` or `RINGMASTER_CONFIG`, default
@@ -309,6 +386,7 @@ Each can also be given as `<NAME>_FILE` pointing at a file.
 | `MISTRAL_API_KEY` | Mistral API key (when a profile uses `mistral`) |
 | `OPENROUTER_API_KEY` | OpenRouter API key (when a profile uses `openrouter`) |
 | any `api_key_env` named in `[llm]` / `[llm.<provider>]` | replaces the default variable for that provider |
+| any `api_key_env` of a `[profiles.<name>] failover` entry | that failover endpoint's key (default: its provider's variable). A missing one is a warning: requests to that endpoint fail and move on |
 | `RINGMASTER_WEBHOOK_SECRET` | the ring app's signing secret, at least 32 characters (required unless `webhook.require_signature = false`) |
 | `NTFY_TOKEN` | ntfy access token, if the topic needs one |
 | the `approval.api_key_env` variable, if set | bearer token for the approval classifier server (a missing one is a warning; calls then go to you) |
@@ -330,7 +408,7 @@ Each can also be given as `<NAME>_FILE` pointing at a file.
 | `webhook.require_signature` | `true` | reject unsigned requests |
 | `webhook.timestamp_tolerance_secs` | `300` | allowed clock skew |
 | `webhook.notify_test_events` | `true` | send a notification for test events |
-| `stt.primary_url` / `stt.fallback_url` | none | whisper-server base URLs |
+| `stt.primary_url` / `stt.fallback_url` | none | whisper-server base URLs (the LLM's equivalent is a profile's `failover`, see [LLM failover](#llm-failover)) |
 | `stt.inference_path` | `/inference` | |
 | `stt.language` | `en` | `auto` to detect |
 | `stt.vocabulary` | `[]` | names to bias recognition with |
@@ -347,6 +425,8 @@ Each can also be given as `<NAME>_FILE` pointing at a file.
 | `llm.request_timeout_secs` / `llm.max_retries` | `120` / `4`; Ollama `600` / `1` | default provider's per-request timeout and retries |
 | `llm.max_tokens` | `16000` for Anthropic, otherwise unset (provider default) | output limit, thinking included |
 | `llm.max_iterations` | `8` | model calls per job, any provider |
+| `llm.failover_connect_timeout_secs` | `3` | connect timeout of every endpoint of a failover chain except the last (1-60), so a machine that is off fails over quickly ([LLM failover](#llm-failover)) |
+| `llm.failover_cooldown_secs` | `60` | an endpoint that failed is tried after the others for this long (0-3600; 0: always in order) |
 | `[llm.<provider>]` `model`, `effort`, `base_url`, `api_key_env`, `request_timeout_secs`, `max_retries`, `max_tokens` | | the same settings for one provider; win over `[llm]` |
 | `llm.anthropic.refusal_fallbacks` | `auto` | `auto` `on` `off` |
 | `llm.openrouter.app_url` / `app_title` | none | OpenRouter attribution headers |
@@ -420,6 +500,7 @@ Each can also be given as `<NAME>_FILE` pointing at a file.
 | `[profiles.<name>]` `keywords` | `[]` | words or phrases that choose this profile when said anywhere in the transcript (whole words; the longest wins, then the profile written first); see [Keywords](#keywords) |
 | `[profiles.<name>]` `keyword_gestures` | `[]` | the gestures on which `keywords` may switch a recording to this profile; empty: they switch nothing |
 | `[profiles.<name>]` `provider`, `model`, `effort`, `max_iterations`, `job_max_age_secs` | | per-profile overrides; a profile with a `provider` other than the default needs a `model` (here or in `[llm.<provider>]`) |
+| `[profiles.<name>]` `failover` | `[]` | other LLM endpoints for this profile, tried in order when the ones before are down: `{ name, provider, model, effort, base_url, api_key_env }`, all optional; see [LLM failover](#llm-failover) |
 | `[profiles.<name>]` `approval_mode` | `approval.mode` | `manual` `shadow` `classifier` `judge` for this profile |
 | `[profiles.<name>.require]` `tool` | none (no guarantee) | the job succeeds only if a call of this tool (glob over `server/tool`, as in `[[tool_policies]]`) met the criteria below; see [Capture reliability](#capture-reliability) |
 | `[profiles.<name>.require]` `result_matching` / `result_not_matching` | `[]` / `[]` | globs over the call's result (its text, and its structured content as JSON; case-insensitive, `*` matches anything): one of the first must match (when given) and none of the second may. The result must not be an error |
@@ -1538,7 +1619,9 @@ for humans). Metrics include `ringmaster_webhook_requests_total{result}`,
 `ringmaster_llm_request_seconds{provider}`,
 `ringmaster_llm_tokens_total{provider,kind}` (input, output, cache_read,
 cache_write; up to 0.1.2 these were `ringmaster_claude_*` without a provider
-label), `ringmaster_tool_calls_total{outcome}`,
+label), `ringmaster_llm_endpoint_requests_total{profile,endpoint,outcome}`
+for profiles with an [LLM failover](#llm-failover) chain (`ok`,
+`unavailable`, `error`), `ringmaster_tool_calls_total{outcome}`,
 `ringmaster_confirmations_total{decision}`,
 `ringmaster_notifications_total{status}`, and for automatic approval
 `ringmaster_approvals_total{mode,backend,outcome}` (per turn needing
@@ -1660,7 +1743,9 @@ example).
 conversation; `confirmations` the hashed one-time tokens and decisions;
 `audit` a timeline per job: `delivery`, `transcript`, `agent_start`,
 `claude_response` (stop reason, tool calls, usage; `llm_response` with the
-provider and finish reason for the other providers), `tool_call` (input,
+provider and finish reason for the other providers; both with the
+`endpoint` that answered for a profile with a failover chain),
+`llm_failover` (an endpoint of the chain that failed: `endpoint`, `error`), `tool_call` (input,
 policy action, result, `approved_by` `human`, `classifier`, `judge` or `auth_code`
 with the code's name in `auth_code`, or `fallback` with `"fallback": true`
 for the capture fallback), `capture_unverified` (a job of a profile with

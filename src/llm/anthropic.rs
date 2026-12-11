@@ -30,7 +30,8 @@ impl Anthropic {
                 api_key.unwrap_or_default(),
                 s.request_timeout,
                 s.max_retries,
-            )?,
+            )?
+            .with_connect_timeout(s.connect_timeout)?,
             max_tokens: s.max_tokens.unwrap_or(16000),
             fallbacks: s.refusal_fallbacks,
             key_env: s

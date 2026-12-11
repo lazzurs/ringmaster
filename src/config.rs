@@ -304,6 +304,15 @@ pub struct LlmConfig {
     pub max_tokens: Option<u32>,
     /// Model calls per job, for every provider.
     pub max_iterations: Option<u32>,
+    /// Connect timeout for an endpoint of a profile's failover chain that
+    /// has another endpoint after it (default
+    /// [`DEFAULT_FAILOVER_CONNECT_TIMEOUT_SECS`]), so a powered-off machine
+    /// fails over in seconds.
+    pub failover_connect_timeout_secs: Option<u64>,
+    /// After a failover, the endpoint that failed is tried after the others
+    /// for this long (default [`DEFAULT_FAILOVER_COOLDOWN_SECS`]; 0: always
+    /// in order).
+    pub failover_cooldown_secs: Option<u64>,
     #[serde(default)]
     pub anthropic: ProviderConfig,
     #[serde(default)]
@@ -354,6 +363,17 @@ pub struct ProviderConfig {
     pub num_ctx: Option<u32>,
 }
 
+/// Default `[llm] failover_connect_timeout_secs`.
+pub const DEFAULT_FAILOVER_CONNECT_TIMEOUT_SECS: u64 = 3;
+/// Default `[llm] failover_cooldown_secs`.
+pub const DEFAULT_FAILOVER_COOLDOWN_SECS: u64 = 60;
+/// Connect timeout of every LLM endpoint outside a failover chain (and of
+/// a chain's last one).
+pub const LLM_CONNECT_TIMEOUT_SECS: u64 = 10;
+/// The name of a failover chain's first endpoint: the profile's own
+/// provider, model and `[llm.<provider>]` endpoint.
+pub const PRIMARY_ENDPOINT: &str = "primary";
+
 /// Default context window asked of Ollama. Its own default on a 16 GB Mac is
 /// 4096 tokens, too small for a system prompt plus tool definitions.
 pub const OLLAMA_DEFAULT_NUM_CTX: u32 = 8192;
@@ -366,6 +386,9 @@ pub struct ProviderSettings {
     /// Where the key comes from (`None`: no key, Ollama's default).
     pub api_key_env: Option<String>,
     pub request_timeout: std::time::Duration,
+    /// How long to wait for a connection ([`LLM_CONNECT_TIMEOUT_SECS`];
+    /// shorter for a failover chain's endpoints but the last).
+    pub connect_timeout: std::time::Duration,
     pub max_retries: u32,
     pub max_tokens: Option<u32>,
     pub refusal_fallbacks: FallbackMode,
@@ -381,6 +404,44 @@ pub struct LlmChoice {
     pub model: String,
     /// Empty: leave it to the provider.
     pub effort: String,
+}
+
+/// One entry of `[profiles.<name>] failover`: another endpoint the
+/// profile's model requests go to when the ones before it are down
+/// (`src/llm/failover.rs`). Not to be confused with the capture
+/// guarantee's `require.fallback`, which is a tool call.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmFailoverConfig {
+    /// Name in logs, metrics and the audit log (default `failover-<n>`,
+    /// counting from 1). Lowercase letters, digits and `-`.
+    pub name: Option<String>,
+    /// Default: the profile's provider.
+    pub provider: Option<Provider>,
+    /// Default: the profile's model for the same provider, otherwise
+    /// resolved like a profile's (`[llm.<provider>]`, ...).
+    pub model: Option<String>,
+    /// Default: the profile's effort for the same provider, otherwise
+    /// resolved like a profile's.
+    pub effort: Option<String>,
+    /// Default: the provider's `base_url`.
+    pub base_url: Option<String>,
+    /// Default: the provider's key variable.
+    pub api_key_env: Option<String>,
+}
+
+/// One resolved endpoint of a profile's failover chain.
+#[derive(Debug, Clone)]
+pub struct LlmEndpoint {
+    /// [`PRIMARY_ENDPOINT`] for the first, then the entry's name.
+    pub name: String,
+    pub choice: LlmChoice,
+    /// Connection settings: the provider's, with the entry's `base_url`
+    /// and `api_key_env`; no retries and a short connect timeout for every
+    /// endpoint but the last.
+    pub settings: ProviderSettings,
+    /// The entry set its own `api_key_env` (its key is read separately).
+    pub own_key: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1372,6 +1433,10 @@ pub struct ProfileConfig {
     /// running the agent (`src/relay/`). Unset: an agent profile.
     #[serde(default)]
     pub relay: Option<RelayConfig>,
+    /// LLM endpoints to try, in order, when the profile's own one is down
+    /// (`src/llm/failover.rs`). Empty (the default): no failover.
+    #[serde(default)]
+    pub failover: Vec<LlmFailoverConfig>,
 }
 
 impl ProfileConfig {
@@ -1583,6 +1648,9 @@ fn default_fallback_title_chars() -> usize {
 pub struct Secrets {
     /// API keys of the providers that have one set.
     pub llm_keys: BTreeMap<Provider, String>,
+    /// Keys of failover endpoints with their own `api_key_env`, by
+    /// variable name.
+    pub endpoint_keys: BTreeMap<String, String>,
     pub webhook_secret: Option<String>,
     pub ntfy_token: Option<String>,
     /// Bearer token for the approval classifier (`approval.api_key_env`).
@@ -1597,6 +1665,10 @@ impl std::fmt::Debug for Secrets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Secrets")
             .field("llm_keys", &self.llm_keys.keys().collect::<Vec<_>>())
+            .field(
+                "endpoint_keys",
+                &self.endpoint_keys.keys().collect::<Vec<_>>(),
+            )
             .field("webhook_secret", &self.webhook_secret.is_some())
             .field("ntfy_token", &self.ntfy_token.is_some())
             .field("classifier_key", &self.classifier_key.is_some())
@@ -1694,6 +1766,62 @@ pub fn display_url(raw: &str) -> String {
     }
 }
 
+/// Whether two base URLs name the same endpoint (a trailing `/` or `/v1`
+/// makes no difference, as in the clients).
+fn same_url(a: &str, b: &str) -> bool {
+    let norm = |u: &str| {
+        let u = u.trim_end_matches('/');
+        u.strip_suffix("/v1").unwrap_or(u).to_ascii_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+/// Keys of failover endpoints with their own `api_key_env`, read with
+/// `lookup` (`secret_from_env`), by variable name. A failover endpoint
+/// without its key only fails its own requests (and the chain moves on):
+/// a warning, never a refusal to start.
+pub fn endpoint_keys(
+    config: &Config,
+    llm_keys: &BTreeMap<Provider, String>,
+    lookup: impl Fn(&str) -> Result<Option<String>>,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let mut keys = BTreeMap::new();
+    let mut warnings = Vec::new();
+    for (name, profile) in &config.profiles {
+        let Ok(chain) = config.llm_chain(profile) else {
+            continue;
+        };
+        for e in chain.iter().skip(1) {
+            let p = e.choice.provider;
+            let var = e.settings.api_key_env.clone().unwrap_or_default();
+            let missing = if !e.own_key {
+                p.needs_key() && !llm_keys.contains_key(&p)
+            } else if keys.contains_key(&var) {
+                false
+            } else {
+                match lookup(&var) {
+                    Ok(Some(k)) => {
+                        keys.insert(var.clone(), k);
+                        false
+                    }
+                    Ok(None) => true,
+                    Err(err) => {
+                        warnings.push(format!("profile {name}: failover {}: {err:#}", e.name));
+                        false
+                    }
+                }
+            };
+            if missing {
+                warnings.push(format!(
+                    "profile {name}: failover {}: {var} is not set; requests to it fail and move on",
+                    e.name
+                ));
+            }
+        }
+    }
+    (keys, warnings)
+}
+
 impl Secrets {
     pub fn from_env(config: &Config) -> Result<Self> {
         let (mcp_headers, mut warnings) = mcp_headers(&config.mcp_servers, secret_from_env);
@@ -1713,6 +1841,8 @@ impl Secrets {
                 Err(e) => warnings.push(format!("{p}: {e:#}")),
             }
         }
+        let (endpoint_keys, key_warnings) = endpoint_keys(config, &llm_keys, secret_from_env);
+        warnings.extend(key_warnings);
         // A missing or unreadable classifier key only costs the classifier:
         // its requests fail and every call goes to a human, as when it is
         // down.
@@ -1732,6 +1862,7 @@ impl Secrets {
         }
         Ok(Self {
             llm_keys,
+            endpoint_keys,
             webhook_secret: secret_from_env(ENV_WEBHOOK_SECRET)?,
             ntfy_token: secret_from_env(ENV_NTFY_TOKEN)?,
             classifier_key,
@@ -1849,6 +1980,7 @@ impl Config {
             base_url,
             api_key_env,
             request_timeout,
+            connect_timeout: std::time::Duration::from_secs(LLM_CONNECT_TIMEOUT_SECS),
             max_retries,
             max_tokens,
             refusal_fallbacks: t.refusal_fallbacks.unwrap_or(self.claude.refusal_fallbacks),
@@ -1936,9 +2068,196 @@ impl Config {
             approval_mode: None,
             require: None,
             relay: None,
+            failover: Vec::new(),
         };
         self.profile_llm(Some(&as_profile))
             .context("approval.judge")
+    }
+
+    /// A profile's failover chain: its own endpoint ([`PRIMARY_ENDPOINT`],
+    /// as [`Config::profile_llm`] and [`Config::provider_settings`] resolve
+    /// it), then each `failover` entry. Empty when the profile has no
+    /// `failover` (its requests go to the shared provider client, as
+    /// before).
+    ///
+    /// Every endpoint but the last gets no retries and the short
+    /// `[llm] failover_connect_timeout_secs`: its failure moves the request
+    /// on to the next one at once. The last keeps its provider's settings.
+    pub fn llm_chain(&self, profile: &ProfileConfig) -> Result<Vec<LlmEndpoint>> {
+        if profile.failover.is_empty() {
+            return Ok(Vec::new());
+        }
+        let primary = self.profile_llm(Some(profile))?;
+        let mut chain = vec![LlmEndpoint {
+            name: PRIMARY_ENDPOINT.into(),
+            settings: self.provider_settings(primary.provider),
+            choice: primary.clone(),
+            own_key: false,
+        }];
+        for (i, f) in profile.failover.iter().enumerate() {
+            let name = f
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("failover-{}", i + 1));
+            let provider = f.provider.unwrap_or(primary.provider);
+            let same = provider == primary.provider;
+            // Same provider: the profile's model and effort, unless the
+            // entry names its own. Another provider: resolved like a
+            // profile that picks it.
+            let as_profile = ProfileConfig {
+                triggers: Vec::new(),
+                keywords: Vec::new(),
+                keyword_gestures: Vec::new(),
+                system_prompt: String::new(),
+                tools: Vec::new(),
+                provider: Some(provider),
+                model: f
+                    .model
+                    .clone()
+                    .or_else(|| same.then(|| primary.model.clone())),
+                effort: f
+                    .effort
+                    .clone()
+                    .or_else(|| same.then(|| primary.effort.clone())),
+                max_iterations: None,
+                job_max_age_secs: None,
+                approval_mode: None,
+                require: None,
+                failover: Vec::new(),
+                relay: None,
+            };
+            let choice = self
+                .profile_llm(Some(&as_profile))
+                .with_context(|| format!("failover {name}"))?;
+            let mut settings = self.provider_settings(provider);
+            if let Some(u) = &f.base_url {
+                settings.base_url = u.clone();
+            }
+            if let Some(v) = &f.api_key_env {
+                settings.api_key_env = Some(v.clone());
+            }
+            chain.push(LlmEndpoint {
+                name,
+                choice,
+                settings,
+                own_key: f.api_key_env.is_some(),
+            });
+        }
+        let connect = std::time::Duration::from_secs(
+            self.llm
+                .failover_connect_timeout_secs
+                .unwrap_or(DEFAULT_FAILOVER_CONNECT_TIMEOUT_SECS),
+        );
+        let last = chain.len() - 1;
+        for e in &mut chain[..last] {
+            e.settings.max_retries = 0;
+            e.settings.connect_timeout = connect;
+        }
+        Ok(chain)
+    }
+
+    /// How long an endpoint that failed is tried after the others.
+    pub fn failover_cooldown(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(
+            self.llm
+                .failover_cooldown_secs
+                .unwrap_or(DEFAULT_FAILOVER_COOLDOWN_SECS),
+        )
+    }
+
+    /// `[profiles.<name>] failover` and the `[llm] failover_*` settings.
+    fn validate_failover(&self) -> Result<()> {
+        if let Some(t) = self.llm.failover_connect_timeout_secs
+            && !(1..=60).contains(&t)
+        {
+            bail!("llm.failover_connect_timeout_secs must be between 1 and 60");
+        }
+        if let Some(t) = self.llm.failover_cooldown_secs
+            && t > 3600
+        {
+            bail!("llm.failover_cooldown_secs must be at most 3600 (0 turns it off)");
+        }
+        for (pname, profile) in &self.profiles {
+            let what = |n: &str| format!("profile {pname}: failover {n}");
+            for (i, f) in profile.failover.iter().enumerate() {
+                let n = f
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("failover-{}", i + 1));
+                if n.is_empty()
+                    || n.len() > 32
+                    || !n
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                {
+                    bail!(
+                        "{}: the name must be 1-32 lowercase letters, digits and '-'",
+                        what(&n)
+                    );
+                }
+                if n == PRIMARY_ENDPOINT {
+                    bail!(
+                        "{}: \"{PRIMARY_ENDPOINT}\" is the profile's own endpoint",
+                        what(&n)
+                    );
+                }
+                if profile.failover[..i].iter().enumerate().any(|(j, g)| {
+                    g.name
+                        .clone()
+                        .unwrap_or_else(|| format!("failover-{}", j + 1))
+                        == n
+                }) {
+                    bail!("{}: duplicate name", what(&n));
+                }
+                for (key, v) in [
+                    ("model", &f.model),
+                    ("effort", &f.effort),
+                    ("api_key_env", &f.api_key_env),
+                ] {
+                    if v.as_deref().is_some_and(|v| v.trim().is_empty()) {
+                        bail!(
+                            "{}: {key} must not be empty (leave it out for the default)",
+                            what(&n)
+                        );
+                    }
+                }
+            }
+            let chain = self
+                .llm_chain(profile)
+                .with_context(|| format!("profile {pname}"))?;
+            for (i, e) in chain.iter().enumerate().skip(1) {
+                let c = &e.choice;
+                if !c.effort.is_empty() && !c.provider.efforts().contains(&c.effort.as_str()) {
+                    bail!(
+                        "{}: unknown effort {:?} for {} ({})",
+                        what(&e.name),
+                        c.effort,
+                        c.provider,
+                        c.provider.efforts().join("|")
+                    );
+                }
+                match url::Url::parse(&e.settings.base_url) {
+                    Ok(u) if u.scheme() == "http" || u.scheme() == "https" => {}
+                    _ => bail!(
+                        "{}: base_url {:?} is not an http(s) URL",
+                        what(&e.name),
+                        display_url(&e.settings.base_url)
+                    ),
+                }
+                if let Some(d) = chain[..i].iter().find(|d| {
+                    d.choice.provider == c.provider
+                        && d.choice.model == c.model
+                        && same_url(&d.settings.base_url, &e.settings.base_url)
+                }) {
+                    bail!(
+                        "{}: same provider, model and base_url as {} (give it another base_url, provider or model)",
+                        what(&e.name),
+                        d.name
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Providers that need their key at start-up: those jobs start with,
@@ -2275,6 +2594,7 @@ impl Config {
         self.validate_keywords()?;
         check_effort(&self.claude.effort)?;
         self.validate_llm()?;
+        self.validate_failover()?;
         self.validate_approval()?;
         for u in [&self.stt.primary_url, &self.stt.fallback_url]
             .into_iter()
@@ -2503,6 +2823,7 @@ fn validate_relay_profile(name: &str, p: &ProfileConfig, relay: &RelayConfig) ->
         ("max_iterations", p.max_iterations.is_some()),
         ("approval_mode", p.approval_mode.is_some()),
         ("require", p.require.is_some()),
+        ("failover", !p.failover.is_empty()),
     ];
     let set: Vec<&str> = agent_only
         .iter()
@@ -2528,6 +2849,24 @@ fn check_effort(e: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn example_failover_parses_once_uncommented() {
+        let text = include_str!("../config.example.toml")
+            .replace("# failover = [", "failover = [")
+            .replace("#   { name = ", "  { name = ")
+            .replace("# ]\ntools = [", "]\ntools = [")
+            .replace(
+                "# failover_connect_timeout_secs",
+                "failover_connect_timeout_secs",
+            )
+            .replace("# failover_cooldown_secs", "failover_cooldown_secs");
+        let cfg = Config::from_toml(&text).expect("example failover is valid");
+        let chain = cfg.llm_chain(&cfg.profiles["capture"]).unwrap();
+        let names: Vec<&str> = chain.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["primary", "mac-b", "hosted"]);
+        assert_eq!(chain[2].choice.model, "claude-haiku-5-5");
+    }
 
     #[test]
     fn example_keywords_parse_once_uncommented() {
@@ -3038,6 +3377,211 @@ basic_auth = { username = "x", password_env = "UNSET" }
         );
     }
 
+    /// A capture profile on a local OpenAI-compatible server, with a second
+    /// one and a hosted last resort.
+    const FAILOVER: &str = r#"
+[llm]
+provider = "anthropic"
+
+[llm.openai]
+base_url = "http://192.0.2.10:8081"
+model = "local-capture"
+effort = "low"
+request_timeout_secs = 300
+max_retries = 2
+
+[profiles.capture]
+triggers = ["single-click-hold"]
+system_prompt = "Capture."
+provider = "openai"
+failover = [
+  { name = "mac-b", base_url = "http://mac-b.local:8081/v1", api_key_env = "MAC_B_KEY" },
+  { provider = "anthropic", model = "claude-haiku-5-5" },
+]
+
+[profiles.command]
+triggers = ["double-click-hold"]
+system_prompt = "Command."
+"#;
+
+    #[test]
+    fn failover_chains_resolve_like_profiles() {
+        let cfg = Config::from_toml(FAILOVER).unwrap();
+        let chain = cfg.llm_chain(&cfg.profiles["capture"]).unwrap();
+        let names: Vec<&str> = chain.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["primary", "mac-b", "failover-2"]);
+        // The primary is the profile's own endpoint, tried once, briefly.
+        let p = &chain[0];
+        assert_eq!(
+            (
+                p.choice.provider,
+                p.choice.model.as_str(),
+                p.choice.effort.as_str()
+            ),
+            (Provider::OpenAi, "local-capture", "low")
+        );
+        assert_eq!(p.settings.base_url, "http://192.0.2.10:8081");
+        assert_eq!(p.settings.max_retries, 0);
+        assert_eq!(
+            p.settings.connect_timeout.as_secs(),
+            DEFAULT_FAILOVER_CONNECT_TIMEOUT_SECS
+        );
+        assert_eq!(p.settings.request_timeout.as_secs(), 300);
+        assert!(!p.own_key);
+        // Same provider: the model, effort and timeouts carry over; its own
+        // URL and key.
+        let b = &chain[1];
+        assert_eq!(b.choice, p.choice);
+        assert_eq!(b.settings.base_url, "http://mac-b.local:8081/v1");
+        assert_eq!(b.settings.api_key_env.as_deref(), Some("MAC_B_KEY"));
+        assert!(b.own_key);
+        assert_eq!(b.settings.max_retries, 0);
+        assert_eq!(b.settings.request_timeout.as_secs(), 300);
+        // Another provider: resolved like a profile that picks it; as the
+        // last endpoint it keeps its retries and connect timeout.
+        let h = &chain[2];
+        assert_eq!(
+            (
+                h.choice.provider,
+                h.choice.model.as_str(),
+                h.choice.effort.as_str()
+            ),
+            (Provider::Anthropic, "claude-haiku-5-5", "low")
+        );
+        assert_eq!(h.settings.base_url, "https://api.anthropic.com");
+        assert_eq!(h.settings.api_key_env.as_deref(), Some("ANTHROPIC_API_KEY"));
+        assert_eq!(h.settings.max_retries, ClaudeConfig::default().max_retries);
+        assert_eq!(
+            h.settings.connect_timeout.as_secs(),
+            LLM_CONNECT_TIMEOUT_SECS
+        );
+        // No failover: no chain, and the shared client's settings.
+        assert!(cfg.llm_chain(&cfg.profiles["command"]).unwrap().is_empty());
+        assert_eq!(
+            cfg.provider_settings(Provider::OpenAi)
+                .connect_timeout
+                .as_secs(),
+            LLM_CONNECT_TIMEOUT_SECS
+        );
+        assert_eq!(cfg.provider_settings(Provider::OpenAi).max_retries, 2);
+        assert_eq!(
+            cfg.failover_cooldown().as_secs(),
+            DEFAULT_FAILOVER_COOLDOWN_SECS
+        );
+        // A failover provider is not required at start-up.
+        assert_eq!(
+            cfg.required_providers().into_iter().collect::<Vec<_>>(),
+            [Provider::Anthropic, Provider::OpenAi]
+        );
+    }
+
+    #[test]
+    fn failover_entries_are_checked() {
+        let with = |entries: &str| {
+            FAILOVER.replace(
+                "failover = [\n  { name = \"mac-b\", base_url = \"http://mac-b.local:8081/v1\", api_key_env = \"MAC_B_KEY\" },\n  { provider = \"anthropic\", model = \"claude-haiku-5-5\" },\n]",
+                &format!("failover = [{entries}]"),
+            )
+        };
+        assert!(with("").contains("failover = []"));
+        assert!(Config::from_toml(&with("")).is_ok());
+        for (entries, needle) in [
+            (
+                r#"{ name = "Mac B", base_url = "http://mac-b.local" }"#,
+                "lowercase",
+            ),
+            (
+                r#"{ name = "primary", base_url = "http://mac-b.local" }"#,
+                "own endpoint",
+            ),
+            (
+                r#"{ name = "b", base_url = "http://mac-b.local" }, { name = "b", base_url = "http://mac-c.local" }"#,
+                "duplicate name",
+            ),
+            (r#"{ base_url = "mac-b.local:8081" }"#, "not an http(s) URL"),
+            (
+                r#"{ base_url = "http://mac-b.local", model = " " }"#,
+                "must not be empty",
+            ),
+            (
+                r#"{ base_url = "http://mac-b.local", effort = "huge" }"#,
+                "unknown effort",
+            ),
+            (r#"{ provider = "mistral" }"#, "no model for provider"),
+            // The profile's own endpoint again (a trailing /v1 is the same).
+            (
+                r#"{ base_url = "http://192.0.2.10:8081/v1/" }"#,
+                "same provider, model and base_url as primary",
+            ),
+            (
+                r#"{ effort = "high" }"#,
+                "same provider, model and base_url as primary",
+            ),
+            (r#"{ name = "x", unknown = 1 }"#, "unknown field"),
+        ] {
+            let err = Config::from_toml(&with(entries)).unwrap_err();
+            assert!(format!("{err:#}").contains(needle), "{entries}: {err:#}");
+        }
+        // Another model on the same server is a different endpoint.
+        assert!(Config::from_toml(&with(r#"{ model = "smaller" }"#)).is_ok());
+        // The [llm] settings.
+        for (extra, needle) in [
+            ("failover_connect_timeout_secs = 0", "between 1 and 60"),
+            ("failover_cooldown_secs = 7200", "at most 3600"),
+        ] {
+            let text = FAILOVER.replace("[llm]\n", &format!("[llm]\n{extra}\n"));
+            let err = Config::from_toml(&text).unwrap_err();
+            assert!(format!("{err:#}").contains(needle), "{extra}: {err:#}");
+        }
+        let cfg = Config::from_toml(&FAILOVER.replace(
+            "[llm]\n",
+            "[llm]\nfailover_connect_timeout_secs = 2\nfailover_cooldown_secs = 0\n",
+        ))
+        .unwrap();
+        let chain = cfg.llm_chain(&cfg.profiles["capture"]).unwrap();
+        assert_eq!(chain[0].settings.connect_timeout.as_secs(), 2);
+        assert!(cfg.failover_cooldown().is_zero());
+        // Array-of-tables form.
+        let cfg = Config::from_toml(&format!(
+            "{}\n[[profiles.p.failover]]\nbase_url = \"http://mac-b.local:11434\"\n",
+            "[llm.ollama]\nmodel = \"qwen3:8b\"\n[profiles.p]\ntriggers = [\"t\"]\nsystem_prompt = \"x\"\nprovider = \"ollama\"\n"
+        ))
+        .unwrap();
+        let chain = cfg.llm_chain(&cfg.profiles["p"]).unwrap();
+        assert_eq!(chain[1].choice.model, "qwen3:8b");
+        assert_eq!(chain[1].name, "failover-1");
+    }
+
+    #[test]
+    fn failover_keys_are_read_and_missing_ones_only_warn() {
+        let cfg = Config::from_toml(FAILOVER).unwrap();
+        let none = BTreeMap::new();
+        let (keys, warnings) = endpoint_keys(&cfg, &none, |_| Ok(None));
+        assert!(keys.is_empty());
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].contains("failover mac-b: MAC_B_KEY is not set"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].contains("failover failover-2: ANTHROPIC_API_KEY is not set"),
+            "{warnings:?}"
+        );
+        let anthropic = [(Provider::Anthropic, "k".to_string())]
+            .into_iter()
+            .collect();
+        let (keys, warnings) = endpoint_keys(&cfg, &anthropic, |v| {
+            Ok((v == "MAC_B_KEY").then(|| "mac-b-test-key".to_string()))
+        });
+        assert_eq!(keys["MAC_B_KEY"], "mac-b-test-key");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let s = Secrets {
+            endpoint_keys: keys,
+            ..Default::default()
+        };
+        assert!(!format!("{s:?}").contains("mac-b-test-key"));
+    }
+
     #[test]
     fn per_profile_provider_and_settings() {
         let cfg = Config::from_toml(&format!(
@@ -3385,6 +3929,10 @@ relay = { kind = "slack", channel = "C0123456789", mention = "U0123456789", toke
             (
                 format!("{relay_line}\napproval_mode = \"manual\""),
                 "remove approval_mode",
+            ),
+            (
+                format!("{relay_line}\nfailover = [{{ base_url = \"http://mac-b.local:8081\" }}]"),
+                "remove failover",
             ),
             (
                 relay_line.replace("C0123456789", "#general"),

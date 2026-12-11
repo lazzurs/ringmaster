@@ -8,6 +8,8 @@
 #                                (Ollama needs no key)
 #   RINGMASTER_WEBHOOK_SECRET    the ring app's signing secret (>= 32 chars)
 #   NTFY_TOKEN                   ntfy access token (optional)
+#   <api_key_env of a failover>  key of a profile's failover endpoint (optional;
+#                                default: its provider's variable above)
 #   <approval.api_key_env>       bearer token for the approval classifier (optional)
 #                                (the LLM judge uses its provider's key above)
 #   <token_env of an MCP server> bearer token for that server (optional)
@@ -79,6 +81,12 @@ max_tokens = 16000
 # Model calls per job, whatever the provider.
 max_iterations = 8
 max_retries = 4
+# For profiles with a failover chain (see [profiles.capture] below): every
+# endpoint but the last gets this connect timeout (a powered-off machine then
+# fails over in seconds), and one that failed is tried after the others for
+# the cooldown (0: always in order).
+# failover_connect_timeout_secs = 3
+# failover_cooldown_secs = 60
 
 [llm.anthropic]
 # auto = on for Opus/Sonnet, off for Haiku (which has no server-side fallback).
@@ -90,6 +98,9 @@ refusal_fallbacks = "auto"
 # [llm.openai]
 # model = "gpt-6.2-sol"
 # effort = "low"            # none | minimal | low | medium | high | xhigh | max (per model)
+# Or any OpenAI-compatible server, e.g. llama.cpp's llama-server on a Mac
+# (it serves the one model it loaded, whatever the model name):
+# base_url = "http://mac.local:8081"
 
 # Mistral. effort -> reasoning_effort; Mistral Small 4 accepts none or high.
 # [llm.mistral]
@@ -493,6 +504,19 @@ triggers = ["single-click-hold"]
 # model here or in [llm.ollama]):
 # provider = "ollama"
 # model = "qwen3:8b"
+# LLM failover (not the capture fallback below, which is a tool call): when
+# the profile's own endpoint is down, times out or answers 5xx/429 (or 401,
+# 402, 404: a problem of that endpoint), the request goes to the next entry.
+# Same provider: the profile's model and effort on another base_url, e.g. a
+# second Mac running the same model. Another provider (a hosted last resort)
+# only takes over a job before its first model reply; after that a job stays
+# on its provider and model. A 400 is never failed over. Each entry may have
+# a name (logs, metrics, audit), provider, model, effort, base_url and
+# api_key_env. See "LLM failover" in the README.
+# failover = [
+#   { name = "mac-b", base_url = "http://mac-b.local:8081" },
+#   { name = "hosted", provider = "anthropic", model = "claude-haiku-5-5" },
+# ]
 tools = [
   "nextcloud/deck_get_boards",
   "nextcloud/deck_get_stacks",

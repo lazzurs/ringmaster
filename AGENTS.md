@@ -41,7 +41,7 @@ outages and pending confirmations resume where they stopped.
 | `src/main.rs` | CLI: `serve`, `healthcheck`, `check-config`, `eval`, `brief run`; logging setup; the runtime (built by hand so `shutdown_timeout` drops stuck blocking threads) | new subcommands, `check-config` output |
 | `src/lib.rs` | `serve()`: wires config, secrets, DB (`open_db` retries and alerts instead of exiting), notifier and alert notifier, LLMs, MCP backend, worker, watchdog, HTTP; `run_service()`: runs them and shuts down within `server.shutdown_grace_secs` | start-up wiring, shutdown |
 | `src/health.rs` | `Health` (heartbeats, jobs in flight, failures, `BlockingTracker`, gauges, `/healthz` reasons, classifier/judge failure counts, relay no-reply runs), `Condition`s, `AlertBook` (debounce, `alerts.json`), `Alerter`, `Watchdog` | alerts, health, gauges |
-| `src/config.rs` | TOML structs (`deny_unknown_fields`), defaults, validation, `Secrets::from_env`, `secret_from_env`, `mcp_headers`, provider resolution (`provider_settings`, `profile_llm`, `judge_llm`, `required_providers`), approval modes and backends (`ApprovalMode`, `ApprovalBackend`, `JudgeConfig`), `FollowUpConfig`, `SpeechConfig` (`[reply.speech]`, `is_entity_id`, `parse_quiet_hours`), `ScheduleConfig` (`[schedule]`; the reserved `[[mcp_servers]]` name), `BriefConfig` (`[[briefs]]`; `prune_briefs` keeps the good ones in `valid_briefs`, `Config::brief`), profile keywords (`ProfileConfig::keywords`/`keyword_gestures`, `validate_keywords`, `profile_order` from the TOML spans, `profiles_in_order`, `in_order`, `keyword_route`, `profiles_from_toml` for the eval), relays (`RelayConfig`, `SlackRelayConfig`, `ProfileConfig::is_relay`, `validate_relay_profile`) | any config key |
+| `src/config.rs` | TOML structs (`deny_unknown_fields`), defaults, validation, `Secrets::from_env`, `secret_from_env`, `mcp_headers`, provider resolution (`provider_settings`, `profile_llm`, `judge_llm`, `required_providers`), LLM failover (`LlmFailoverConfig`, `llm_chain`, `validate_failover`, `endpoint_keys`), approval modes and backends (`ApprovalMode`, `ApprovalBackend`, `JudgeConfig`), `FollowUpConfig`, `SpeechConfig` (`[reply.speech]`, `is_entity_id`, `parse_quiet_hours`), `ScheduleConfig` (`[schedule]`; the reserved `[[mcp_servers]]` name), `BriefConfig` (`[[briefs]]`; `prune_briefs` keeps the good ones in `valid_briefs`, `Config::brief`), profile keywords (`ProfileConfig::keywords`/`keyword_gestures`, `validate_keywords`, `profile_order` from the TOML spans, `profiles_in_order`, `in_order`, `keyword_route`, `profiles_from_toml` for the eval), relays (`RelayConfig`, `SlackRelayConfig`, `ProfileConfig::is_relay`, `validate_relay_profile`) | any config key |
 | `src/http.rs` | axum router: webhook, `/confirm/*`, `/healthz` (in-memory health + bounded ping), `/metrics` (refreshes health gauges) | routes |
 | `src/webhook.rs` | webhook handler (bounded by `STORE_TIMEOUT`): version, signature, refuse while the DB is corrupt, dedupe, multipart, audio write (`io_permits`), delivery + job insert | webhook behaviour |
 | `src/signature.rs` | HMAC-SHA256 signing string and constant-time verify | signature format |
@@ -66,10 +66,11 @@ outages and pending confirmations resume where they stopped.
 | `src/confirm.rs` | `GET /confirm/{token}` page, `POST /confirm/{token}/{approve,deny}` | confirmation UX |
 | `src/notify.rs` | `Notifier` trait, ntfy client (`with_topic` for alerts), `Kind` (incl. `Alert`, `Recovered`), `LogNotifier` | notifications |
 | `src/claude.rs` | thin Anthropic Messages client (headers, usage metrics); legacy re-exports | Anthropic HTTP details |
-| `src/llm/mod.rs` | `Provider`, `ChatModel` trait, `Turn`/`StopKind`/`ToolCall`/`ToolResult`, `Llms`, `parse_arguments` | adding a provider |
+| `src/llm/mod.rs` | `Provider`, `ChatModel` trait, `Turn`/`StopKind`/`ToolCall`/`ToolResult`, `Llms` (shared clients per provider, failover chains per profile, `with_endpoint_keys`), `parse_arguments` | adding a provider |
 | `src/llm/anthropic.rs` | Anthropic adapter: request body, cache breakpoints, fallbacks, `sanitize_fallback` | Claude request/response shape |
 | `src/llm/chat.rs` | OpenAI-style adapter with a `Dialect` per provider (OpenAI, Mistral, OpenRouter, Ollama native) | other providers' shapes |
-| `src/llm/transport.rs` | shared JSON POST with retries, quota detection, error formatting | retry rules |
+| `src/llm/transport.rs` | shared JSON POST with retries, quota detection, error formatting, connect timeout (`with_connect_timeout`) | retry rules |
+| `src/llm/failover.rs` | LLM endpoint failover: `Chain` (a profile's endpoints, `serves`, `complete`), `Cooldowns`, `fails_over` (which errors move a request on), `Start` (a job moving to another endpoint's provider/model before its first reply) | failover rules |
 | `src/eval/mod.rs` | `ringmaster eval`: `Options`, `ModelSpec` (`provider:model`, resolved like a profile), `Row` (one per request, `results.jsonl`), `Sink` (redacts every key), `run`, `offered_tools` (fixtures + distractors through `agent::prepare_tools`) | the eval CLI, results format |
 | `src/eval/fixtures.rs` | fixture formats and checks: `Matcher`/`MatchSet` (policy-rule syntax, matched by `Policies::first_match`), `Script` (scripted tool results, `{{/pointer}}` templates), agent/capture/judge suites, `profile_of` (keyword routing as in production; `AgentCase::profile` checked at load) | fixture formats |
 | `src/eval/suites.rs` | `Runner::converse` (production first message, adapters and error results, scripted tools), agent scoring (`score_call`, `turn_outcome`), `capture_outcome` (false success, junk cards), judge and classifier runs, cold/warm | scoring |
@@ -159,7 +160,10 @@ outages and pending confirmations resume where they stopped.
    blocks of a declined attempt before a `fallback` block); `chat.rs` keeps a
    whitelist plus `Dialect::echo` fields (`reasoning_details`, Ollama
    `thinking`). Provider, model, effort, system prompt and tools are frozen
-   in `AgentState` when the job starts and never change for that job.
+   in `AgentState` when the job starts and never change for that job. The
+   one exception is an LLM failover before the job's first model reply
+   (invariant 22): the job then starts on that endpoint's provider, model
+   and effort, with its first message rebuilt in that provider's format.
 3. **Prompt caching.** Volatile context (current time, recording time,
    gesture, transcript source, unavailable servers, transcript) goes only in
    the first user message (`agent::context_text`), never in the system prompt
@@ -704,6 +708,37 @@ outages and pending confirmations resume where they stopped.
     - Tests: the relay tests at the end of `tests/pipeline.rs` (`FakeSlack`,
       `relay_harness`, `look`, `watch_over`), `src/relay/mod.rs`,
       `src/relay/slack.rs`, the relay config tests in `src/config.rs`.
+
+22. **LLM failover only moves a request when the endpoint is the problem,
+    and never moves a conversation to another format** (`src/llm/failover.rs`,
+    `Config::llm_chain`, `Agent::complete`).
+    - Only profiles with `failover` have a `Chain`; every other request goes
+      to the shared provider client exactly as before (10 s connect timeout,
+      the provider's retries).
+    - `fails_over`: transient errors (network, timeouts, 408, 429, 5xx,
+      529, unusable responses) and endpoint errors (401, 402, 404, quota
+      429, redirects, missing or unusable key) move on; anything else
+      (400, 403, refusals, `MaxTokens`, malformed or empty replies) ends the
+      request at once, so `rejects_tools` and the tools-dropped retry still
+      see a 400 unchanged.
+    - Eligible endpoints: all of them while the conversation is only the
+      first user message (`Chain::serves`/`complete`); afterwards only those
+      with the job's provider and model. A different provider, model or
+      effort before the first reply becomes the job's (`Start`; saved with
+      the reply). A job no endpoint can serve uses the shared client.
+    - Every endpoint but the last: no retries, `failover_connect_timeout_secs`.
+      `Cooldowns` (shared, keyed by provider and base URL, never logged)
+      put an endpoint that failed last for `failover_cooldown_secs`; it is
+      never skipped. All failed: transient if any failure was transient.
+    - Each failed endpoint is audited (`llm_failover`), the answering one
+      is in the response audit (`endpoint`), counted in
+      `ringmaster_llm_endpoint_requests_total{profile,endpoint,outcome}`
+      (names, never URLs). Keys: per-entry `api_key_env` read by
+      `config::endpoint_keys` into `Secrets::endpoint_keys` (redacting
+      `Debug`); a missing one is a warning, never a refusal to start, and
+      the clients hold keys as sensitive headers like any other.
+    - Tests: `src/llm/failover.rs`, the failover tests in `src/config.rs`,
+      the `failover_*` tests at the end of `tests/pipeline.rs`.
 
 Other behaviour to keep: `GET /confirm/*` never changes state; confirmation
 tokens are 256-bit, stored hashed (`hash_token`), single use, and expire after

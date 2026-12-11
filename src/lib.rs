@@ -113,7 +113,7 @@ pub async fn serve(config_path: &Path) -> Result<()> {
         .ok();
 
     let health = Arc::new(Health::new(&config, db::now()));
-    let llms = Llms::new(&config, &secrets.llm_keys)?;
+    let llms = Llms::with_endpoint_keys(&config, &secrets.llm_keys, &secrets.endpoint_keys)?;
     let tools: Arc<dyn ToolBackend> = Arc::new(McpBackend::new(
         config.mcp_servers.clone(),
         secrets.mcp_headers.clone(),

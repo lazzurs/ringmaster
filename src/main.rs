@@ -346,6 +346,22 @@ async fn run(cli: Cli) -> ExitCode {
                                 .unwrap_or_default()
                         );
                     }
+                    if let Ok(chain) = c.llm_chain(p) {
+                        for e in chain.iter().skip(1) {
+                            println!(
+                                "    failover {}: {} {} at {}{}",
+                                e.name,
+                                e.choice.provider,
+                                e.choice.model,
+                                ringmaster::config::display_url(&e.settings.base_url),
+                                e.settings
+                                    .api_key_env
+                                    .as_ref()
+                                    .map(|v| format!(" (key from {v})"))
+                                    .unwrap_or_default()
+                            );
+                        }
+                    }
                     if let Some(r) = &p.require {
                         println!(
                             "    requires a {} call that met its criteria; fallback: {}",

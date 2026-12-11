@@ -121,7 +121,8 @@ impl ChatCompletions {
         Ok(Self {
             provider: s.provider,
             dialect: d,
-            transport: Transport::new(s.provider, s.request_timeout, s.max_retries)?,
+            transport: Transport::new(s.provider, s.request_timeout, s.max_retries)?
+                .with_connect_timeout(s.connect_timeout)?,
             url: format!("{base}{}", d.path),
             headers,
             key_env: s.api_key_env.clone(),
