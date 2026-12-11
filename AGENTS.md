@@ -726,10 +726,23 @@ outages and pending confirmations resume where they stopped.
       with the job's provider and model. A different provider, model or
       effort before the first reply becomes the job's (`Start`; saved with
       the reply). A job no endpoint can serve uses the shared client.
-    - Every endpoint but the last: no retries, `failover_connect_timeout_secs`.
-      `Cooldowns` (shared, keyed by provider and base URL, never logged)
-      put an endpoint that failed last for `failover_cooldown_secs`; it is
-      never skipped. All failed: transient if any failure was transient.
+    - A chain is never less patient than no chain: each endpoint has a
+      `full` client (provider retries and timeouts, `LlmEndpoint::settings`)
+      and a `quick` one (no retries, `failover_connect_timeout_secs`,
+      request timeout capped at `failover_request_timeout_secs`,
+      `LlmEndpoint::quick`). The last endpoint a request can still go to,
+      after eligibility and cooldown ordering, uses `full`; every one
+      before it `quick` (`Chain::complete`).
+    - `Cooldowns` (shared; keyed by provider, base URL, model and key
+      variable, never logged) put an endpoint that failed last for
+      `failover_cooldown_secs`; it is never skipped. All failed: transient
+      if any failure was transient. A request error from a later endpoint
+      after a transient failure is transient too (no tools dropped, no
+      permanent failure on a fallback's verdict).
+    - Keys (`EndpointKey`): the primary and entries on the provider's own
+      `base_url` send the provider's key; an entry with its own `base_url`
+      sends none unless it sets `api_key_env` (a provider key never goes to
+      another host unasked; `check-config` warns).
     - Each failed endpoint is audited (`llm_failover`), the answering one
       is in the response audit (`endpoint`), counted in
       `ringmaster_llm_endpoint_requests_total{profile,endpoint,outcome}`

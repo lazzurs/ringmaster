@@ -309,6 +309,12 @@ pub struct LlmConfig {
     /// [`DEFAULT_FAILOVER_CONNECT_TIMEOUT_SECS`]), so a powered-off machine
     /// fails over in seconds.
     pub failover_connect_timeout_secs: Option<u64>,
+    /// Longest wait for an answer from a failover chain's endpoint that is
+    /// not the last one tried (default
+    /// [`DEFAULT_FAILOVER_REQUEST_TIMEOUT_SECS`]; the provider's
+    /// `request_timeout_secs` when that is shorter), so a hung server
+    /// cannot use up a job's attempt before the next endpoint is tried.
+    pub failover_request_timeout_secs: Option<u64>,
     /// After a failover, the endpoint that failed is tried after the others
     /// for this long (default [`DEFAULT_FAILOVER_COOLDOWN_SECS`]; 0: always
     /// in order).
@@ -365,6 +371,8 @@ pub struct ProviderConfig {
 
 /// Default `[llm] failover_connect_timeout_secs`.
 pub const DEFAULT_FAILOVER_CONNECT_TIMEOUT_SECS: u64 = 3;
+/// Default `[llm] failover_request_timeout_secs`.
+pub const DEFAULT_FAILOVER_REQUEST_TIMEOUT_SECS: u64 = 120;
 /// Default `[llm] failover_cooldown_secs`.
 pub const DEFAULT_FAILOVER_COOLDOWN_SECS: u64 = 60;
 /// Connect timeout of every LLM endpoint outside a failover chain (and of
@@ -430,18 +438,33 @@ pub struct LlmFailoverConfig {
     pub api_key_env: Option<String>,
 }
 
+/// Which key a failover chain's endpoint sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointKey {
+    /// Its provider's (`[llm.<provider>]`): the primary, and entries on the
+    /// provider's own `base_url`.
+    Provider,
+    /// The entry's own `api_key_env` (read into `Secrets::endpoint_keys`).
+    Own,
+    /// None: an entry with a `base_url` of its own and no `api_key_env`.
+    /// The provider's key is never sent to another host unasked.
+    None,
+}
+
 /// One resolved endpoint of a profile's failover chain.
 #[derive(Debug, Clone)]
 pub struct LlmEndpoint {
     /// [`PRIMARY_ENDPOINT`] for the first, then the entry's name.
     pub name: String,
     pub choice: LlmChoice,
-    /// Connection settings: the provider's, with the entry's `base_url`
-    /// and `api_key_env`; no retries and a short connect timeout for every
-    /// endpoint but the last.
+    /// Connection settings when it is the last endpoint a request may go
+    /// to: the provider's, with the entry's `base_url` and `api_key_env`.
     pub settings: ProviderSettings,
-    /// The entry set its own `api_key_env` (its key is read separately).
-    pub own_key: bool,
+    /// The same when another endpoint comes after it: no retries, the
+    /// short `failover_connect_timeout_secs`, the request timeout capped
+    /// at `failover_request_timeout_secs`.
+    pub quick: ProviderSettings,
+    pub key: EndpointKey,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1794,7 +1817,9 @@ pub fn endpoint_keys(
         for e in chain.iter().skip(1) {
             let p = e.choice.provider;
             let var = e.settings.api_key_env.clone().unwrap_or_default();
-            let missing = if !e.own_key {
+            let missing = if e.key == EndpointKey::None {
+                false
+            } else if e.key == EndpointKey::Provider {
                 p.needs_key() && !llm_keys.contains_key(&p)
             } else if keys.contains_key(&var) {
                 false
@@ -2080,20 +2105,20 @@ impl Config {
     /// `failover` (its requests go to the shared provider client, as
     /// before).
     ///
-    /// Every endpoint but the last gets no retries and the short
-    /// `[llm] failover_connect_timeout_secs`: its failure moves the request
-    /// on to the next one at once. The last keeps its provider's settings.
+    /// Each endpoint has two sets of settings: `settings` (the provider's
+    /// retries and timeouts) for when it is the last endpoint a request can
+    /// still go to, and `quick` for when another one comes after it.
     pub fn llm_chain(&self, profile: &ProfileConfig) -> Result<Vec<LlmEndpoint>> {
         if profile.failover.is_empty() {
             return Ok(Vec::new());
         }
         let primary = self.profile_llm(Some(profile))?;
-        let mut chain = vec![LlmEndpoint {
-            name: PRIMARY_ENDPOINT.into(),
-            settings: self.provider_settings(primary.provider),
-            choice: primary.clone(),
-            own_key: false,
-        }];
+        let mut chain = vec![(
+            PRIMARY_ENDPOINT.to_string(),
+            primary.clone(),
+            self.provider_settings(primary.provider),
+            EndpointKey::Provider,
+        )];
         for (i, f) in profile.failover.iter().enumerate() {
             let name = f
                 .name
@@ -2130,30 +2155,47 @@ impl Config {
                 .profile_llm(Some(&as_profile))
                 .with_context(|| format!("failover {name}"))?;
             let mut settings = self.provider_settings(provider);
-            if let Some(u) = &f.base_url {
+            let mut key = EndpointKey::Provider;
+            if let Some(u) = &f.base_url
+                && !same_url(u, &settings.base_url)
+            {
+                // Another host: the provider's key stays where it belongs.
                 settings.base_url = u.clone();
+                settings.api_key_env = None;
+                key = EndpointKey::None;
             }
             if let Some(v) = &f.api_key_env {
                 settings.api_key_env = Some(v.clone());
+                key = EndpointKey::Own;
             }
-            chain.push(LlmEndpoint {
-                name,
-                choice,
-                settings,
-                own_key: f.api_key_env.is_some(),
-            });
+            chain.push((name, choice, settings, key));
         }
         let connect = std::time::Duration::from_secs(
             self.llm
                 .failover_connect_timeout_secs
                 .unwrap_or(DEFAULT_FAILOVER_CONNECT_TIMEOUT_SECS),
         );
-        let last = chain.len() - 1;
-        for e in &mut chain[..last] {
-            e.settings.max_retries = 0;
-            e.settings.connect_timeout = connect;
-        }
-        Ok(chain)
+        let request = std::time::Duration::from_secs(
+            self.llm
+                .failover_request_timeout_secs
+                .unwrap_or(DEFAULT_FAILOVER_REQUEST_TIMEOUT_SECS),
+        );
+        Ok(chain
+            .into_iter()
+            .map(|(name, choice, settings, key)| {
+                let mut quick = settings.clone();
+                quick.max_retries = 0;
+                quick.connect_timeout = connect;
+                quick.request_timeout = request.min(settings.request_timeout);
+                LlmEndpoint {
+                    name,
+                    choice,
+                    settings,
+                    quick,
+                    key,
+                }
+            })
+            .collect())
     }
 
     /// How long an endpoint that failed is tried after the others.
@@ -2171,6 +2213,11 @@ impl Config {
             && !(1..=60).contains(&t)
         {
             bail!("llm.failover_connect_timeout_secs must be between 1 and 60");
+        }
+        if let Some(t) = self.llm.failover_request_timeout_secs
+            && !(1..=3600).contains(&t)
+        {
+            bail!("llm.failover_request_timeout_secs must be between 1 and 3600");
         }
         if let Some(t) = self.llm.failover_cooldown_secs
             && t > 3600
@@ -3410,7 +3457,9 @@ system_prompt = "Command."
         let chain = cfg.llm_chain(&cfg.profiles["capture"]).unwrap();
         let names: Vec<&str> = chain.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["primary", "mac-b", "failover-2"]);
-        // The primary is the profile's own endpoint, tried once, briefly.
+        // The primary is the profile's own endpoint: the provider's settings
+        // when it is the last one a request can go to, tried once and
+        // briefly when another comes after it.
         let p = &chain[0];
         assert_eq!(
             (
@@ -3421,21 +3470,31 @@ system_prompt = "Command."
             (Provider::OpenAi, "local-capture", "low")
         );
         assert_eq!(p.settings.base_url, "http://192.0.2.10:8081");
-        assert_eq!(p.settings.max_retries, 0);
+        assert_eq!(p.settings.max_retries, 2);
         assert_eq!(
             p.settings.connect_timeout.as_secs(),
-            DEFAULT_FAILOVER_CONNECT_TIMEOUT_SECS
+            LLM_CONNECT_TIMEOUT_SECS
         );
         assert_eq!(p.settings.request_timeout.as_secs(), 300);
-        assert!(!p.own_key);
+        assert_eq!(p.quick.max_retries, 0);
+        assert_eq!(
+            p.quick.connect_timeout.as_secs(),
+            DEFAULT_FAILOVER_CONNECT_TIMEOUT_SECS
+        );
+        assert_eq!(
+            p.quick.request_timeout.as_secs(),
+            DEFAULT_FAILOVER_REQUEST_TIMEOUT_SECS
+        );
+        assert_eq!(p.key, EndpointKey::Provider);
         // Same provider: the model, effort and timeouts carry over; its own
         // URL and key.
         let b = &chain[1];
         assert_eq!(b.choice, p.choice);
         assert_eq!(b.settings.base_url, "http://mac-b.local:8081/v1");
         assert_eq!(b.settings.api_key_env.as_deref(), Some("MAC_B_KEY"));
-        assert!(b.own_key);
-        assert_eq!(b.settings.max_retries, 0);
+        assert_eq!(b.key, EndpointKey::Own);
+        assert_eq!(b.settings.max_retries, 2);
+        assert_eq!(b.quick.max_retries, 0);
         assert_eq!(b.settings.request_timeout.as_secs(), 300);
         // Another provider: resolved like a profile that picks it; as the
         // last endpoint it keeps its retries and connect timeout.
@@ -3455,6 +3514,14 @@ system_prompt = "Command."
             h.settings.connect_timeout.as_secs(),
             LLM_CONNECT_TIMEOUT_SECS
         );
+        assert_eq!(h.key, EndpointKey::Provider);
+        // The cap never lengthens a shorter request timeout.
+        let short = Config::from_toml(
+            &FAILOVER.replace("request_timeout_secs = 300", "request_timeout_secs = 30"),
+        )
+        .unwrap();
+        let chain = short.llm_chain(&short.profiles["capture"]).unwrap();
+        assert_eq!(chain[0].quick.request_timeout.as_secs(), 30);
         // No failover: no chain, and the shared client's settings.
         assert!(cfg.llm_chain(&cfg.profiles["command"]).unwrap().is_empty());
         assert_eq!(
@@ -3472,6 +3539,34 @@ system_prompt = "Command."
         assert_eq!(
             cfg.required_providers().into_iter().collect::<Vec<_>>(),
             [Provider::Anthropic, Provider::OpenAi]
+        );
+    }
+
+    #[test]
+    fn a_failover_on_another_host_never_inherits_the_provider_key() {
+        let text = FAILOVER.replace(
+            r#"{ name = "mac-b", base_url = "http://mac-b.local:8081/v1", api_key_env = "MAC_B_KEY" },"#,
+            r#"{ name = "mac-b", base_url = "http://mac-b.local:8081" },
+  { name = "same-host", base_url = "http://192.0.2.10:8081/", model = "smaller" },"#,
+        );
+        let cfg = Config::from_toml(&text).unwrap();
+        let chain = cfg.llm_chain(&cfg.profiles["capture"]).unwrap();
+        let b = &chain[1];
+        assert_eq!(b.name, "mac-b");
+        assert_eq!(b.key, EndpointKey::None);
+        assert_eq!(b.settings.api_key_env, None);
+        assert_eq!(b.quick.api_key_env, None);
+        // The provider's own host keeps the provider's key.
+        let same = &chain[2];
+        assert_eq!(same.key, EndpointKey::Provider);
+        assert_eq!(same.settings.api_key_env.as_deref(), Some("OPENAI_API_KEY"));
+        // Nothing to read or warn about for a keyless endpoint.
+        let openai = [(Provider::OpenAi, "k".to_string())].into_iter().collect();
+        let (keys, warnings) = endpoint_keys(&cfg, &openai, |_| Ok(None));
+        assert!(keys.is_empty());
+        assert!(
+            warnings.iter().all(|w| !w.contains("mac-b")),
+            "{warnings:?}"
         );
     }
 
@@ -3528,6 +3623,7 @@ system_prompt = "Command."
         for (extra, needle) in [
             ("failover_connect_timeout_secs = 0", "between 1 and 60"),
             ("failover_cooldown_secs = 7200", "at most 3600"),
+            ("failover_request_timeout_secs = 0", "between 1 and 3600"),
         ] {
             let text = FAILOVER.replace("[llm]\n", &format!("[llm]\n{extra}\n"));
             let err = Config::from_toml(&text).unwrap_err();
@@ -3539,7 +3635,7 @@ system_prompt = "Command."
         ))
         .unwrap();
         let chain = cfg.llm_chain(&cfg.profiles["capture"]).unwrap();
-        assert_eq!(chain[0].settings.connect_timeout.as_secs(), 2);
+        assert_eq!(chain[0].quick.connect_timeout.as_secs(), 2);
         assert!(cfg.failover_cooldown().is_zero());
         // Array-of-tables form.
         let cfg = Config::from_toml(&format!(

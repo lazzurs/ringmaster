@@ -9,7 +9,7 @@
 #   RINGMASTER_WEBHOOK_SECRET    the ring app's signing secret (>= 32 chars)
 #   NTFY_TOKEN                   ntfy access token (optional)
 #   <api_key_env of a failover>  key of a profile's failover endpoint (optional;
-#                                default: its provider's variable above)
+#                                without it, one on another base_url gets none)
 #   <approval.api_key_env>       bearer token for the approval classifier (optional)
 #                                (the LLM judge uses its provider's key above)
 #   <token_env of an MCP server> bearer token for that server (optional)
@@ -81,11 +81,13 @@ max_tokens = 16000
 # Model calls per job, whatever the provider.
 max_iterations = 8
 max_retries = 4
-# For profiles with a failover chain (see [profiles.capture] below): every
-# endpoint but the last gets this connect timeout (a powered-off machine then
-# fails over in seconds), and one that failed is tried after the others for
-# the cooldown (0: always in order).
+# For profiles with a failover chain (see [profiles.capture] below): an
+# endpoint with another one after it gets this connect timeout (a powered-off
+# machine then fails over in seconds) and at most this long to answer (a hung
+# one); the last endpoint left keeps its provider's retries and timeouts. One
+# that failed is tried after the others for the cooldown (0: in order).
 # failover_connect_timeout_secs = 3
+# failover_request_timeout_secs = 120
 # failover_cooldown_secs = 60
 
 [llm.anthropic]
@@ -512,9 +514,11 @@ triggers = ["single-click-hold"]
 # only takes over a job before its first model reply; after that a job stays
 # on its provider and model. A 400 is never failed over. Each entry may have
 # a name (logs, metrics, audit), provider, model, effort, base_url and
-# api_key_env. See "LLM failover" in the README.
+# api_key_env. An entry with its own base_url sends no key unless it sets
+# api_key_env (the provider's key never goes to another host). See "LLM
+# failover" in the README.
 # failover = [
-#   { name = "mac-b", base_url = "http://mac-b.local:8081" },
+#   { name = "mac-b", base_url = "http://mac-b.local:8081", api_key_env = "MAC_B_API_KEY" },
 #   { name = "hosted", provider = "anthropic", model = "claude-haiku-5-5" },
 # ]
 tools = [

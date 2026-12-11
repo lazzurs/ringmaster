@@ -126,7 +126,9 @@ impl ChatCompletions {
             url: format!("{base}{}", d.path),
             headers,
             key_env: s.api_key_env.clone(),
-            missing_key: api_key.is_none() && s.provider.needs_key(),
+            // No key variable at all: a failover endpoint on another host
+            // without a key of its own, called without one.
+            missing_key: api_key.is_none() && s.provider.needs_key() && s.api_key_env.is_some(),
             invalid_key,
             max_tokens: s.max_tokens,
             num_ctx: s.num_ctx,

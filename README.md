@@ -309,7 +309,9 @@ model = "local-capture"               # llama-server serves whatever it loaded
 [profiles.capture]
 provider = "openai"
 failover = [
-  { name = "mac-b", base_url = "http://mac-b.local:8081" },
+  # A server on another host gets no key unless the entry names one; drop
+  # api_key_env if that llama-server runs without --api-key.
+  { name = "mac-b", base_url = "http://mac-b.local:8081", api_key_env = "MAC_B_API_KEY" },
   { name = "haiku", provider = "anthropic", model = "claude-haiku-5-5" },
 ]
 ```
@@ -318,8 +320,12 @@ Each entry takes `name` (in logs, metrics and the audit log; default
 `failover-1`, `failover-2`, ...; the profile's own endpoint is `primary`),
 `provider` (default: the profile's), `model` and `effort` (default: the
 profile's for the same provider, otherwise resolved as for a profile that
-picks that provider), `base_url` (default: the provider's) and `api_key_env`
-(default: the provider's variable). Timeouts, `max_tokens` and the other
+picks that provider), `base_url` (default: the provider's) and `api_key_env`.
+**Keys**: an entry on the provider's own `base_url` sends the provider's key;
+an entry with a `base_url` of its own sends **no key** unless it sets
+`api_key_env`, so the provider's key (say, your OpenAI key) never goes to
+another host, possibly over plain HTTP on the LAN. `check-config` warns
+about such entries. Timeouts, `max_tokens` and the other
 connection settings come from `[llm.<provider>]`. `check-config` lists each
 profile's chain and refuses bad entries (names, URLs, models, efforts, an
 entry that is the same provider, model and URL as one before it). Profiles
@@ -336,13 +342,25 @@ the model did not save the note.
   first-request 400 without tools), a 403 (a guardrail or permission block
   is not an outage), a refusal, a cut-off reply or an empty or malformed
   reply from the model.
-* **Fast**: every endpoint but the last is tried once (no retries) with a
-  3-second connect timeout (`llm.failover_connect_timeout_secs`), so a Mac
-  that is switched off costs seconds. The last one keeps its provider's
-  `max_retries` and 10-second connect timeout. An endpoint that failed is
-  tried after the others for `llm.failover_cooldown_secs` (60), so later
-  requests do not wait on it; it is still tried, last, and the first answer
-  puts it back in front. Shared by every profile that uses the endpoint.
+* **Fast, but never less patient than no chain**: every endpoint a request
+  tries before its last eligible one is tried once (no retries), with a
+  3-second connect timeout (`llm.failover_connect_timeout_secs`) and at
+  most `llm.failover_request_timeout_secs` (120) to answer (or its
+  provider's `request_timeout_secs`, if shorter). The last endpoint the
+  request can still go to (after the rules below and the cooldown order)
+  keeps its provider's `max_retries`, timeouts and 10-second connect
+  timeout, exactly as without a chain: once a job is past its first reply
+  and only its own endpoint is left, a 503 is retried as before. A Mac
+  that is switched off (connection refused or no answer to connect) costs
+  about 3 seconds; one that accepts the connection but hangs costs up to
+  the request cap, so with two local endpoints in front of a hosted one,
+  keep `failover_request_timeout_secs` well under `agent.attempt_timeout_secs`
+  (900) or the attempt may end before the last resort is asked. An
+  endpoint that failed is tried after the others for
+  `llm.failover_cooldown_secs` (60), so later requests do not wait on it;
+  it is still tried, last, and its first answer puts it back in front. The
+  cooldown belongs to the endpoint (provider, URL, model and key variable),
+  shared by every profile that uses it.
 * **Per request**: each model request of a job walks the chain. Until the
   job's first model reply any endpoint may take it, and a different
   provider, model or effort then becomes the job's for good (its first
@@ -356,7 +374,10 @@ the model did not save the note.
   (and its "delayed" notice) until a Mac answers or its max age.
 * **When everything fails**: the request fails as it would without a chain:
   transient if any endpoint was down (back-off and retry), permanent if
-  every one failed for its own permanent reason. The capture guarantee
+  every one failed for its own permanent reason. A request error (a 400)
+  from a later endpoint after an earlier one was down is transient too: the
+  job waits for its own endpoint instead of letting the fallback's verdict
+  drop its tools or fail it. The capture guarantee
   works as before on top: a permanent failure still runs `require.fallback`.
 * **Observability**: each failure is logged at `warn` (profile, endpoint,
   error, next endpoint), an answer from anything but the primary at `info`,
@@ -386,7 +407,7 @@ Each can also be given as `<NAME>_FILE` pointing at a file.
 | `MISTRAL_API_KEY` | Mistral API key (when a profile uses `mistral`) |
 | `OPENROUTER_API_KEY` | OpenRouter API key (when a profile uses `openrouter`) |
 | any `api_key_env` named in `[llm]` / `[llm.<provider>]` | replaces the default variable for that provider |
-| any `api_key_env` of a `[profiles.<name>] failover` entry | that failover endpoint's key (default: its provider's variable). A missing one is a warning: requests to that endpoint fail and move on |
+| any `api_key_env` of a `[profiles.<name>] failover` entry | that failover endpoint's key. Without one, an entry on the provider's own `base_url` uses the provider's key and an entry with its own `base_url` sends none. A missing one is a warning: requests to that endpoint fail and move on |
 | `RINGMASTER_WEBHOOK_SECRET` | the ring app's signing secret, at least 32 characters (required unless `webhook.require_signature = false`) |
 | `NTFY_TOKEN` | ntfy access token, if the topic needs one |
 | the `approval.api_key_env` variable, if set | bearer token for the approval classifier server (a missing one is a warning; calls then go to you) |
@@ -425,7 +446,8 @@ Each can also be given as `<NAME>_FILE` pointing at a file.
 | `llm.request_timeout_secs` / `llm.max_retries` | `120` / `4`; Ollama `600` / `1` | default provider's per-request timeout and retries |
 | `llm.max_tokens` | `16000` for Anthropic, otherwise unset (provider default) | output limit, thinking included |
 | `llm.max_iterations` | `8` | model calls per job, any provider |
-| `llm.failover_connect_timeout_secs` | `3` | connect timeout of every endpoint of a failover chain except the last (1-60), so a machine that is off fails over quickly ([LLM failover](#llm-failover)) |
+| `llm.failover_connect_timeout_secs` | `3` | connect timeout of a failover chain endpoint that has another one after it (1-60), so a machine that is off fails over quickly ([LLM failover](#llm-failover)) |
+| `llm.failover_request_timeout_secs` | `120` | longest wait for an answer from a failover chain endpoint that has another one after it (1-3600; the provider's `request_timeout_secs` if shorter), so a hung server does not use up the attempt |
 | `llm.failover_cooldown_secs` | `60` | an endpoint that failed is tried after the others for this long (0-3600; 0: always in order) |
 | `[llm.<provider>]` `model`, `effort`, `base_url`, `api_key_env`, `request_timeout_secs`, `max_retries`, `max_tokens` | | the same settings for one provider; win over `[llm]` |
 | `llm.anthropic.refusal_fallbacks` | `auto` | `auto` `on` `off` |

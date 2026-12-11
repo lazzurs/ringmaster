@@ -8389,20 +8389,31 @@ async fn failover_every_endpoint_down_retries_later_like_before() {
 
 #[tokio::test]
 async fn failover_a_permanent_error_on_the_backup_still_gets_the_capture_fallback() {
+    // The primary refuses the key (its own problem: failed over), the
+    // backup rejects the request: nothing was down, so the 400 stands, the
+    // retry without tools gets another, and the capture guarantee files the
+    // whole transcript.
+    let primary = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .set_body_json(json!({"error": {"message": "invalid api key"}})),
+        )
+        .mount(&primary)
+        .await;
     let deck = start_deck(false, free_port()).await;
     let config = failover_capture_config(
         &format!("{REQUIRE}{FALLBACK}"),
-        &dead_url(),
+        &primary.uri(),
         r#"{ name = "mac-b", base_url = "{{llm_url}}" }"#,
     );
     let bad = json!({"__status": 400, "__body": {"error": {"message": "bad request"}}});
     let h = capture_harness(&config, vec![bad.clone(), bad], &deck).await;
     run_command(&h, "rec-fo-7", "single-click-hold").await;
 
-    // The backup's 400 is not failed over (and the retry without tools gets
-    // another); the capture guarantee files the whole transcript.
     let job = h.db.get_job(1).await.unwrap().unwrap();
     assert_eq!(job.status, JobStatus::Done);
+    assert_eq!(audit_of(&h, "tools_dropped").await.len(), 1);
     let cards = cards(&deck);
     assert_eq!(cards.len(), 1, "{cards:?}");
     assert_eq!(cards[0]["description"], NOTE);
@@ -8412,4 +8423,36 @@ async fn failover_a_permanent_error_on_the_backup_still_gets_the_capture_fallbac
         "{}",
         notes[0].body
     );
+}
+
+#[tokio::test]
+async fn failover_a_last_resort_400_after_an_outage_keeps_the_tools() {
+    // The local server is off and the hosted last resort rejects the
+    // request: the job waits for its own endpoint. Its tools stay, it is
+    // not failed, and nothing is filed by the fallback yet.
+    let deck = start_deck(false, free_port()).await;
+    let config = failover_capture_config(
+        &format!("{REQUIRE}{FALLBACK}"),
+        &dead_url(),
+        r#"{ name = "haiku", provider = "anthropic", model = "claude-haiku-5-5" }"#,
+    );
+    let bad = json!({"__status": 400, "__body": {"type": "error", "error": {"type": "invalid_request_error", "message": "tools.0: bad schema"}}});
+    let h = capture_harness(&config, vec![bad], &deck).await;
+    run_command(&h, "rec-fo-8", "single-click-hold").await;
+
+    let job = h.db.get_job(1).await.unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Queued);
+    assert!(audit_of(&h, "tools_dropped").await.is_empty());
+    assert!(audit_of(&h, "capture_unverified").await.is_empty());
+    assert!(cards(&deck).is_empty());
+    let state = job_state(&h).await;
+    assert_eq!(state["provider"], "openai");
+    assert!(!state["tools"].as_array().unwrap().is_empty());
+    assert!(state["unavailable"].as_array().unwrap().is_empty());
+    let failed: Vec<Value> = audit_of(&h, "llm_failover")
+        .await
+        .iter()
+        .map(|f| f["endpoint"].clone())
+        .collect();
+    assert_eq!(failed, [json!("primary"), json!("haiku")]);
 }

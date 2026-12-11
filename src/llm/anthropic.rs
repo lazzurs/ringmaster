@@ -19,7 +19,9 @@ pub struct Anthropic {
     client: ClaudeClient,
     max_tokens: u32,
     fallbacks: FallbackMode,
-    key_env: String,
+    /// `None`: a failover endpoint on another host with no key of its
+    /// own, which is called without one.
+    key_env: Option<String>,
 }
 
 impl Anthropic {
@@ -34,10 +36,7 @@ impl Anthropic {
             .with_connect_timeout(s.connect_timeout)?,
             max_tokens: s.max_tokens.unwrap_or(16000),
             fallbacks: s.refusal_fallbacks,
-            key_env: s
-                .api_key_env
-                .clone()
-                .unwrap_or_else(|| "ANTHROPIC_API_KEY".into()),
+            key_env: s.api_key_env.clone(),
         })
     }
 
@@ -81,10 +80,11 @@ impl ChatModel for Anthropic {
     }
 
     async fn complete(&self, req: &ChatRequest<'_>) -> Result<Turn, LlmError> {
-        if !self.client.has_key() {
+        if let Some(var) = &self.key_env
+            && !self.client.has_key()
+        {
             return Err(LlmError::Permanent(format!(
-                "no API key for anthropic: {} is not set",
-                self.key_env
+                "no API key for anthropic: {var} is not set"
             )));
         }
         let (body, betas) = self.body(req);

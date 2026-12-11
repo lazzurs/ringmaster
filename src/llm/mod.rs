@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::Config;
+use crate::config::{Config, EndpointKey};
 use crate::tools::ToolDef;
 
 #[derive(
@@ -254,17 +254,15 @@ impl Llms {
             let settings = config.provider_settings(p);
             models.insert(p, client(&settings, keys.get(&p).cloned())?);
         }
-        let chains = failover::chains(config, |e| {
-            let key = if e.own_key {
-                e.settings
-                    .api_key_env
-                    .as_ref()
-                    .and_then(|v| endpoint_keys.get(v))
-                    .cloned()
-            } else {
-                keys.get(&e.choice.provider).cloned()
-            };
-            client(&e.settings, key)
+        let chains = failover::chains(config, |e| match e.key {
+            EndpointKey::Provider => keys.get(&e.choice.provider).cloned(),
+            EndpointKey::Own => e
+                .settings
+                .api_key_env
+                .as_ref()
+                .and_then(|v| endpoint_keys.get(v))
+                .cloned(),
+            EndpointKey::None => None,
         })?;
         Ok(Self {
             models,
@@ -297,7 +295,7 @@ impl Llms {
     }
 }
 
-fn client(
+pub(crate) fn client(
     settings: &crate::config::ProviderSettings,
     key: Option<String>,
 ) -> anyhow::Result<Arc<dyn ChatModel>> {
