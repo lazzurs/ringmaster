@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.19](https://github.com/lazzurs/ringmaster/compare/v0.1.18...v0.1.19) (2026-12-11)
+
+
+### Features
+
+* relay profiles that forward recordings to an agent in Slack ([#60](https://github.com/lazzurs/ringmaster/issues/60)) ([da2b2d8](https://github.com/lazzurs/ringmaster/commit/da2b2d8bcf6d7a263428e8f5ea32936e818f052d))
+
+
+### Bug Fixes
+
+* **deps:** update serde_json for RUSTSEC-2026-0649/0650/0659 and replace yanked crates ([#58](https://github.com/lazzurs/ringmaster/issues/58)) ([2210eb9](https://github.com/lazzurs/ringmaster/commit/2210eb936af3fa47a85e990459ffb7925c18ed9f))
+
 ## [0.1.18](https://github.com/lazzurs/ringmaster/compare/v0.1.17...v0.1.18) (2026-11-29)
 
 
