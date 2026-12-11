@@ -19,6 +19,8 @@
 #   HOMEY_MCP_TOKEN=...                     (if the Homey MCP server needs one)
 #   SHIELDSTRAL_API_KEY=...                 (if [approval] api_key_env names it and
 #                                            llama-server runs with --api-key)
+#   SLACK_BOT_TOKEN=xoxb-...                (if a relay profile's token_env names it;
+#                                            see docs/slack-relay.md)
 #   RINGMASTER_CODE_ALARM=delta beta 5      (if [auth_codes.codes.alarm] names it; several
 #                                            spoken forms separated by |; or mount a
 #                                            secret file and set RINGMASTER_CODE_ALARM_FILE)
@@ -51,6 +53,9 @@ services:
       NTFY_TOKEN: ${NTFY_TOKEN:-}
       HOMEY_MCP_TOKEN: ${HOMEY_MCP_TOKEN:-}
       SHIELDSTRAL_API_KEY: ${SHIELDSTRAL_API_KEY:-}
+      # Slack bot token for relay profiles (a missing one is a warning;
+      # those recordings then fail with what you said).
+      SLACK_BOT_TOKEN: ${SLACK_BOT_TOKEN:-}
       # Spoken authorisation codes ([auth_codes]); Ringmaster refuses to
       # start if a configured code has no value.
       RINGMASTER_CODE_ALARM: ${RINGMASTER_CODE_ALARM:-}

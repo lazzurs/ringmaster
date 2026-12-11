@@ -21,7 +21,7 @@ use serde_json::Value;
 use crate::agent::AgentState;
 use crate::schedule::Kind as ScheduleKind;
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 const MIGRATION_1: &str = r#"
 CREATE TABLE deliveries (
@@ -180,6 +180,20 @@ PRAGMA user_version = 6;
 COMMIT;
 "#;
 
+/// Relays (`relay` in `[profiles.<name>]`, `src/relay/`): the job's relay
+/// progress (`RelayState` as JSON), the thread it posted in
+/// (`<channel>/<thread ts>`) and its place in that thread (0: it started
+/// it; follow-ups count up). One transaction, the version bump included.
+const MIGRATION_7: &str = r#"
+BEGIN;
+ALTER TABLE jobs ADD COLUMN relay_state TEXT;
+ALTER TABLE jobs ADD COLUMN relay_thread TEXT;
+ALTER TABLE jobs ADD COLUMN relay_seq INTEGER;
+CREATE INDEX jobs_relay_thread ON jobs(relay_thread);
+PRAGMA user_version = 7;
+COMMIT;
+"#;
+
 /// A lockout of `code` actions after too many wrong codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lockout {
@@ -285,6 +299,9 @@ pub struct Job {
     /// The keyword that switched the job from its gesture's profile to
     /// `profile` (`src/keywords.rs`).
     pub keyword: Option<String>,
+    /// A relay job's progress (`src/relay/`): set once it asked for
+    /// approval or started posting.
+    pub relay: Option<crate::relay::RelayState>,
 }
 
 /// The brief run a job was made for.
@@ -746,6 +763,9 @@ impl Db {
         }
         if version < 6 {
             conn.execute_batch(MIGRATION_6)?;
+        }
+        if version < 7 {
+            conn.execute_batch(MIGRATION_7)?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self {
@@ -1589,6 +1609,113 @@ impl Db {
         .await
     }
 
+    // ---- relays ----
+
+    /// Save a relay job's progress.
+    pub async fn save_relay(&self, id: i64, state: &crate::relay::RelayState) -> Result<()> {
+        let json = serde_json::to_string(state)?;
+        self.call(move |c| {
+            c.execute(
+                "UPDATE jobs SET relay_state = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id, json, now()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Save a relay job's progress and put it back in the queue until
+    /// `next_attempt_at` (its next look at the thread) without counting the
+    /// attempt: it is waiting for a reply, not failing, and takes no slot.
+    pub async fn relay_wait(
+        &self,
+        id: i64,
+        state: &crate::relay::RelayState,
+        next_attempt_at: i64,
+    ) -> Result<()> {
+        let json = serde_json::to_string(state)?;
+        self.call(move |c| {
+            c.execute(
+                "UPDATE jobs SET relay_state = ?2, status = 'queued', next_attempt_at = ?3, \
+                 attempts = MAX(attempts - 1, 0), updated_at = ?4 WHERE id = ?1",
+                params![id, json, next_attempt_at, now()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Record the thread a relay job started by posting (`seq` 0), or
+    /// (`None`) that it holds none: a post that failed gives up its place.
+    pub async fn set_relay_thread(&self, id: i64, thread: Option<String>) -> Result<()> {
+        self.call(move |c| {
+            c.execute(
+                "UPDATE jobs SET relay_thread = ?2, relay_seq = CASE WHEN ?2 IS NULL THEN NULL ELSE 0 END, \
+                 updated_at = ?3 WHERE id = ?1",
+                params![id, thread, now()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Take the next place in `thread` for a follow-up about to post in it,
+    /// before posting (so the jobs already watching it know a post is
+    /// coming). Returns the place (1 for the first follow-up).
+    pub async fn claim_relay_thread(&self, id: i64, thread: String) -> Result<i64> {
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let seq: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(relay_seq), 0) + 1 FROM jobs WHERE relay_thread = ?1 AND id != ?2",
+                params![thread, id],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "UPDATE jobs SET relay_thread = ?2, relay_seq = ?3, updated_at = ?4 WHERE id = ?1",
+                params![id, thread, seq, now()],
+            )?;
+            tx.commit()?;
+            Ok(seq)
+        })
+        .await
+    }
+
+    /// The latest relay thread of `profile` other than job `id`'s: its key
+    /// and the states of every job in it (for the follow-up window).
+    pub async fn latest_relay_thread(
+        &self,
+        profile: String,
+        id: i64,
+    ) -> Result<Option<(String, Vec<crate::relay::RelayState>)>> {
+        self.call(move |c| {
+            let thread: Option<String> = c
+                .query_row(
+                    "SELECT relay_thread FROM jobs WHERE profile = ?1 AND id != ?2 \
+                     AND relay_thread IS NOT NULL ORDER BY id DESC LIMIT 1",
+                    params![profile, id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(thread) = thread else {
+                return Ok(None);
+            };
+            let states = relay_states(c, &thread, id, -1)?;
+            Ok(Some((thread, states)))
+        })
+        .await
+    }
+
+    /// The states of the jobs that posted (or are posting) in `thread` after
+    /// place `seq`: a watcher hands over what comes after their posts.
+    pub async fn relay_successors(
+        &self,
+        id: i64,
+        thread: String,
+        seq: i64,
+    ) -> Result<Vec<crate::relay::RelayState>> {
+        self.call(move |c| relay_states(c, &thread, id, seq)).await
+    }
+
     // ---- confirmations ----
 
     pub async fn create_confirmation(
@@ -1805,7 +1932,7 @@ fn load_job(c: &Connection, id: i64) -> Result<Option<Job>, LoadError> {
              j.transcript_source, j.agent_state, j.retry_notified, d.trigger, d.recorded_at_ms, \
              d.audio_path, d.phone_transcription, d.phone_code, j.code_auth, j.follows, \
              j.schedule_id, s.kind, s.text, s.due_at, s.created_at, \
-             j.brief_run_id, b.name, b.due_at, b.manual, j.profile_keyword \
+             j.brief_run_id, b.name, b.due_at, b.manual, j.profile_keyword, j.relay_state \
              FROM jobs j JOIN deliveries d ON d.delivery_id = j.delivery_id \
              LEFT JOIN schedules s ON s.id = j.schedule_id \
              LEFT JOIN brief_runs b ON b.id = j.brief_run_id WHERE j.id = ?1",
@@ -1839,6 +1966,7 @@ fn load_job(c: &Connection, id: i64) -> Result<Option<Job>, LoadError> {
                         schedule: None,
                         brief: None,
                         keyword: r.get(26)?,
+                        relay: None,
                     },
                     r.get::<_, Option<String>>(8)?,
                     (
@@ -1854,11 +1982,12 @@ fn load_job(c: &Connection, id: i64) -> Result<Option<Job>, LoadError> {
                         r.get::<_, Option<i64>>(24)?,
                         r.get::<_, Option<bool>>(25)?,
                     ),
+                    r.get::<_, Option<String>>(27)?,
                 ))
             },
         )
         .optional()?;
-    let Some((mut job, state, schedule, brief)) = row else {
+    let Some((mut job, state, schedule, brief, relay)) = row else {
         return Ok(None);
     };
     match brief {
@@ -1897,6 +2026,12 @@ fn load_job(c: &Connection, id: i64) -> Result<Option<Job>, LoadError> {
             )));
         }
     }
+    if let Some(r) = relay {
+        job.relay = Some(
+            serde_json::from_str(&r)
+                .map_err(|e| LoadError::Unreadable(format!("decoding relay state: {e}")))?,
+        );
+    }
     if let Some(s) = state {
         job.agent_state = Some(
             serde_json::from_str(&s)
@@ -1904,6 +2039,28 @@ fn load_job(c: &Connection, id: i64) -> Result<Option<Job>, LoadError> {
         );
     }
     Ok(Some(job))
+}
+
+/// The readable relay states of the jobs in `thread` other than `id`, with
+/// a place after `seq` (`-1`: all).
+fn relay_states(
+    c: &Connection,
+    thread: &str,
+    id: i64,
+    seq: i64,
+) -> Result<Vec<crate::relay::RelayState>> {
+    let mut st = c.prepare(
+        "SELECT relay_state FROM jobs WHERE relay_thread = ?1 AND id != ?2 \
+         AND COALESCE(relay_seq, 0) > ?3 AND relay_state IS NOT NULL ORDER BY relay_seq, id",
+    )?;
+    let rows = st
+        .query_map(params![thread, id, seq], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // One unreadable row must not stop the others' replies.
+    Ok(rows
+        .iter()
+        .filter_map(|s| serde_json::from_str(s).ok())
+        .collect())
 }
 
 /// The delivery and queued job of brief run `run` (inside the caller's

@@ -662,6 +662,11 @@ impl ScheduleConfig {
                     "schedule.profiles: profile {name:?} has `require` (a capture); it cannot schedule"
                 );
             }
+            if p.is_relay() {
+                bail!(
+                    "schedule.profiles: profile {name:?} is a relay (it runs no model); it cannot schedule"
+                );
+            }
             let filter = crate::policy::ToolFilter::new(&p.tools)
                 .with_context(|| format!("profile {name} tools"))?;
             if !filter.allows(&tool) {
@@ -1337,7 +1342,9 @@ pub struct ProfileConfig {
     /// keywords never switch anything.
     #[serde(default)]
     pub keyword_gestures: Vec<String>,
-    /// Appended to the base system prompt.
+    /// Appended to the base system prompt. Required for agent profiles;
+    /// a relay profile has none.
+    #[serde(default)]
     pub system_prompt: String,
     /// Globs over `<server>/<tool>` the profile may use. Empty = no tools.
     #[serde(default)]
@@ -1361,6 +1368,160 @@ pub struct ProfileConfig {
     /// is the result, as before.
     #[serde(default)]
     pub require: Option<RequireConfig>,
+    /// Forward the transcript, as heard, to a chat destination instead of
+    /// running the agent (`src/relay/`). Unset: an agent profile.
+    #[serde(default)]
+    pub relay: Option<RelayConfig>,
+}
+
+impl ProfileConfig {
+    /// Whether the profile relays instead of running the agent.
+    pub fn is_relay(&self) -> bool {
+        self.relay.is_some()
+    }
+}
+
+/// `relay = { kind = "...", ... }` in a profile: where a relay profile's
+/// recordings go. One variant per transport; Slack is the only one so far.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RelayConfig {
+    Slack(SlackRelayConfig),
+}
+
+impl RelayConfig {
+    /// `slack`, ... (metrics, audit, `check-config`).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            RelayConfig::Slack(_) => "slack",
+        }
+    }
+
+    /// Ask Approve/Deny on ntfy before anything is sent.
+    pub fn confirm(&self) -> bool {
+        match self {
+            RelayConfig::Slack(s) => s.confirm,
+        }
+    }
+
+    /// How long replies are watched for after a post (0: not at all).
+    pub fn await_reply_secs(&self) -> u64 {
+        match self {
+            RelayConfig::Slack(s) => s.await_reply_secs,
+        }
+    }
+
+    /// Relays in a row without a reply before an alert (0: never).
+    pub fn alert_after_unanswered(&self) -> u32 {
+        match self {
+            RelayConfig::Slack(s) => s.alert_after_unanswered,
+        }
+    }
+
+    /// The environment variable holding the credential.
+    pub fn token_env(&self) -> &str {
+        match self {
+            RelayConfig::Slack(s) => &s.token_env,
+        }
+    }
+
+    fn validate(&self, profile: &str) -> Result<()> {
+        let at = format!("profiles.{profile}.relay");
+        if !is_env_name(self.token_env()) {
+            bail!(
+                "{at}.token_env {:?} must be an environment variable name (A-Z, 0-9, _)",
+                self.token_env()
+            );
+        }
+        if self.await_reply_secs() > MAX_RELAY_AWAIT_SECS {
+            bail!("{at}.await_reply_secs must be at most {MAX_RELAY_AWAIT_SECS}");
+        }
+        match self {
+            RelayConfig::Slack(s) => {
+                if !is_slack_id(&s.channel, &['C', 'G']) {
+                    bail!(
+                        "{at}.channel {:?} must be a Slack channel id (C0123456789), not a name",
+                        s.channel
+                    );
+                }
+                if !is_slack_id(&s.mention, &['U', 'W']) {
+                    bail!(
+                        "{at}.mention {:?} must be a Slack member id (U0123456789), not a name",
+                        s.mention
+                    );
+                }
+                match url::Url::parse(&s.api_base_url) {
+                    Ok(u) if u.scheme() == "https" || u.scheme() == "http" => {}
+                    _ => bail!(
+                        "{at}.api_base_url {:?} is not an http(s) URL",
+                        display_url(&s.api_base_url)
+                    ),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Upper bound for a relay's `await_reply_secs`.
+pub const MAX_RELAY_AWAIT_SECS: u64 = 3600;
+
+/// `relay = { kind = "slack", ... }`: post the transcript in a Slack
+/// channel with the bot token, mentioning `mention`, and pass on that
+/// member's replies in the post's thread (`src/relay/slack.rs`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlackRelayConfig {
+    /// The channel id (`C...`; Slack: channel details, at the bottom).
+    pub channel: String,
+    /// The member id (`U...`) to mention, whose thread replies are passed
+    /// on.
+    pub mention: String,
+    /// Environment variable (or `<NAME>_FILE`) holding the bot token
+    /// (`xoxb-...`).
+    pub token_env: String,
+    /// Watch the thread for replies this long after posting (0: post only).
+    #[serde(default = "default_relay_await_secs")]
+    pub await_reply_secs: u64,
+    /// Ask Approve/Deny on ntfy before posting.
+    #[serde(default)]
+    pub confirm: bool,
+    /// Alert after this many posts in a row got no reply (0: never).
+    #[serde(default = "default_relay_alert_after")]
+    pub alert_after_unanswered: u32,
+    /// Slack's Web API (a proxy, or a test server).
+    #[serde(default = "default_slack_api")]
+    pub api_base_url: String,
+}
+
+fn default_relay_await_secs() -> u64 {
+    300
+}
+
+fn default_relay_alert_after() -> u32 {
+    3
+}
+
+fn default_slack_api() -> String {
+    "https://slack.com/api".into()
+}
+
+/// `C0123456789`-style ids: one of `prefixes`, then upper-case letters and
+/// digits.
+fn is_slack_id(s: &str, prefixes: &[char]) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| prefixes.contains(&c))
+        && s.len() >= 8
+        && s.len() <= 24
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+}
+
+/// An environment variable name as Ringmaster's other `*_env` keys use them.
+fn is_env_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with(|c: char| c.is_ascii_digit())
+        && s.chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
 /// `[profiles.<name>.require]`: a job succeeds only if a call of `tool`
@@ -1774,6 +1935,7 @@ impl Config {
             job_max_age_secs: None,
             approval_mode: None,
             require: None,
+            relay: None,
         };
         self.profile_llm(Some(&as_profile))
             .context("approval.judge")
@@ -1869,6 +2031,7 @@ impl Config {
         let mut used: std::collections::BTreeSet<Provider> = self
             .profiles
             .values()
+            .filter(|p| !p.is_relay())
             .map(|p| p.provider.unwrap_or_else(|| self.default_provider()))
             .collect();
         if used.is_empty() {
@@ -1893,7 +2056,7 @@ impl Config {
                 check(c.provider, &c.effort, "llm")?;
             }
         }
-        for (name, profile) in &self.profiles {
+        for (name, profile) in self.profiles.iter().filter(|(_, p)| !p.is_relay()) {
             let c = self
                 .profile_llm(Some(profile))
                 .with_context(|| format!("profile {name}"))?;
@@ -2100,6 +2263,13 @@ impl Config {
             if let Some(r) = &p.require {
                 crate::capture::Requirement::new(r, &p.tools)
                     .with_context(|| format!("profiles.{name}.require"))?;
+            }
+            match &p.relay {
+                Some(relay) => validate_relay_profile(name, p, relay)?,
+                None if p.system_prompt.trim().is_empty() => bail!(
+                    "profiles.{name}: system_prompt is required (or set relay to forward recordings instead of running the agent)"
+                ),
+                None => {}
             }
         }
         self.validate_keywords()?;
@@ -2321,6 +2491,33 @@ pub fn profiles_from_toml(text: &str) -> Result<(BTreeMap<String, ProfileConfig>
     Ok((f.profiles, profile_order(text)))
 }
 
+/// A relay profile forwards the transcript and runs no model: the agent's
+/// settings would be silently ignored, so they are refused.
+fn validate_relay_profile(name: &str, p: &ProfileConfig, relay: &RelayConfig) -> Result<()> {
+    let agent_only = [
+        ("system_prompt", !p.system_prompt.trim().is_empty()),
+        ("tools", !p.tools.is_empty()),
+        ("provider", p.provider.is_some()),
+        ("model", p.model.is_some()),
+        ("effort", p.effort.is_some()),
+        ("max_iterations", p.max_iterations.is_some()),
+        ("approval_mode", p.approval_mode.is_some()),
+        ("require", p.require.is_some()),
+    ];
+    let set: Vec<&str> = agent_only
+        .iter()
+        .filter(|(_, set)| *set)
+        .map(|(k, _)| *k)
+        .collect();
+    if !set.is_empty() {
+        bail!(
+            "profiles.{name} has a relay, so it runs no model; remove {} (a relay forwards the transcript as heard; use relay.confirm to approve each post)",
+            set.join(", ")
+        );
+    }
+    relay.validate(name)
+}
+
 fn check_effort(e: &str) -> Result<()> {
     match e {
         "low" | "medium" | "high" | "xhigh" | "max" => Ok(()),
@@ -2335,8 +2532,9 @@ mod tests {
     #[test]
     fn example_keywords_parse_once_uncommented() {
         let text = include_str!("../config.example.toml")
-            .replace("# keywords = ", "keywords = ")
-            .replace("# keyword_gestures = ", "keyword_gestures = ");
+            // The capture profile's (the relay example's come later).
+            .replacen("# keywords = ", "keywords = ", 1)
+            .replacen("# keyword_gestures = ", "keyword_gestures = ", 1);
         let cfg = Config::from_toml(&text).expect("example keywords are valid");
         let route = cfg
             .keyword_route(
@@ -2349,6 +2547,25 @@ mod tests {
             cfg.keyword_route("single-click-hold", "turn on the lights")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn example_relay_parses_once_uncommented() {
+        let example = include_str!("../config.example.toml");
+        let start = example.find("# [profiles.assistant]").unwrap();
+        let block: String = example[start..]
+            .lines()
+            .take_while(|l| !l.starts_with("# # ") && !l.trim().is_empty())
+            .map(|l| format!("{}\n", l.trim_start_matches("# ")))
+            .collect();
+        let text = format!("{example}\n{block}");
+        let cfg = Config::from_toml(&text).expect("example relay is valid");
+        let p = &cfg.profiles["assistant"];
+        assert!(p.is_relay());
+        let route = cfg
+            .keyword_route("double-click-hold", "Sage, what is on tomorrow?")
+            .unwrap();
+        assert_eq!(route.profile, "assistant");
     }
 
     #[test]
@@ -3116,5 +3333,117 @@ arguments = { stackId = 7, title = "{{title}}", description = "{{transcript}}", 
         );
         // Only the whole phrase, not its parts.
         assert_eq!(redact_credentials("lima 9", None::<&str>), "lima 9");
+    }
+
+    const RELAY: &str = r#"
+[profiles.command]
+triggers = ["double-click-hold"]
+system_prompt = "c"
+
+[profiles.assistant]
+triggers = []
+keywords = ["sage"]
+keyword_gestures = ["double-click-hold"]
+relay = { kind = "slack", channel = "C0123456789", mention = "U0123456789", token_env = "SLACK_BOT_TOKEN" }
+"#;
+
+    #[test]
+    fn relay_profiles_parse_with_defaults_and_need_no_model() {
+        let cfg = Config::from_toml(RELAY).unwrap();
+        let p = &cfg.profiles["assistant"];
+        assert!(p.is_relay());
+        let r = p.relay.as_ref().unwrap();
+        assert_eq!(r.kind(), "slack");
+        assert_eq!(r.await_reply_secs(), 300);
+        assert!(!r.confirm());
+        assert_eq!(r.alert_after_unanswered(), 3);
+        assert_eq!(r.token_env(), "SLACK_BOT_TOKEN");
+        let RelayConfig::Slack(s) = r;
+        assert_eq!(s.api_base_url, "https://slack.com/api");
+        // Only the agent profile's provider is in use.
+        assert_eq!(cfg.used_providers().len(), 1);
+        // A relay-only profile on a provider with no model is still fine.
+        let only = RELAY.replace(
+            "system_prompt = \"c\"",
+            "system_prompt = \"c\"\nprovider = \"anthropic\"",
+        );
+        Config::from_toml(&only).unwrap();
+    }
+
+    #[test]
+    fn relay_profiles_refuse_agent_settings_and_bad_ids() {
+        let relay_line = "relay = { kind = \"slack\", channel = \"C0123456789\", mention = \"U0123456789\", token_env = \"SLACK_BOT_TOKEN\" }";
+        for (change, why) in [
+            (
+                format!("{relay_line}\nsystem_prompt = \"x\""),
+                "remove system_prompt",
+            ),
+            (
+                format!("{relay_line}\ntools = [\"*/*\"]\nmodel = \"m\""),
+                "remove tools, model",
+            ),
+            (
+                format!("{relay_line}\napproval_mode = \"manual\""),
+                "remove approval_mode",
+            ),
+            (
+                relay_line.replace("C0123456789", "#general"),
+                "must be a Slack channel id",
+            ),
+            (
+                relay_line.replace("U0123456789", "sage"),
+                "must be a Slack member id",
+            ),
+            (
+                relay_line.replace("SLACK_BOT_TOKEN", "xoxb-not-a-name"),
+                "must be an environment variable name",
+            ),
+            (
+                relay_line.replace(", token_env = \"SLACK_BOT_TOKEN\"", ""),
+                "token_env",
+            ),
+            (
+                relay_line.replace(" }", ", await_reply_secs = 7200 }"),
+                "await_reply_secs must be at most",
+            ),
+            (
+                relay_line.replace(" }", ", api_base_url = \"ftp://x\" }"),
+                "api_base_url",
+            ),
+            (relay_line.replace(" }", ", colour = 1 }"), "unknown field"),
+            (
+                relay_line.replace("\"slack\"", "\"email\""),
+                "unknown variant",
+            ),
+        ] {
+            let text = RELAY.replace(relay_line, &change);
+            assert_ne!(text, RELAY, "{change}");
+            let e = format!("{:#}", Config::from_toml(&text).unwrap_err());
+            assert!(e.contains(why), "{change}: {e}");
+        }
+    }
+
+    #[test]
+    fn agent_profiles_still_need_a_system_prompt_and_relays_cannot_schedule() {
+        let e = Config::from_toml("[profiles.a]\ntriggers = [\"x\"]\n").unwrap_err();
+        assert!(
+            format!("{e:#}").contains("system_prompt is required"),
+            "{e:#}"
+        );
+        let e = Config::from_toml(&format!(
+            "{RELAY}\n[schedule]\nenabled = true\nprofiles = [\"assistant\"]\n"
+        ))
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("is a relay"), "{e:#}");
+        let cfg = Config::from_toml(&format!(
+            "{RELAY}\n[[briefs]]\nname = \"b\"\nschedule = \"07:00\"\nprofile = \"assistant\"\nprompt = \"p\"\n"
+        ))
+        .unwrap();
+        assert!(cfg.valid_briefs.is_empty());
+        assert!(
+            cfg.mcp_warnings.iter().any(|w| w.contains("is a relay")),
+            "{:?}",
+            cfg.mcp_warnings
+        );
     }
 }

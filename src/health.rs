@@ -53,10 +53,11 @@ pub enum Condition {
     ClassifierFailing,
     AuthCodeLockout,
     JudgeFailing,
+    RelayUnanswered,
 }
 
 impl Condition {
-    pub const ALL: [Condition; 10] = [
+    pub const ALL: [Condition; 11] = [
         Condition::DatabaseCorrupt,
         Condition::DatabaseFailing,
         Condition::WorkerStalled,
@@ -67,6 +68,7 @@ impl Condition {
         Condition::ClassifierFailing,
         Condition::AuthCodeLockout,
         Condition::JudgeFailing,
+        Condition::RelayUnanswered,
     ];
 
     pub fn key(self) -> &'static str {
@@ -81,6 +83,7 @@ impl Condition {
             Condition::ClassifierFailing => "classifier_failing",
             Condition::AuthCodeLockout => "auth_code_lockout",
             Condition::JudgeFailing => "judge_failing",
+            Condition::RelayUnanswered => "relay_unanswered",
         }
     }
 
@@ -96,6 +99,7 @@ impl Condition {
             Condition::ClassifierFailing => "approval classifier failing",
             Condition::AuthCodeLockout => "authorisation codes locked out",
             Condition::JudgeFailing => "approval judge failing",
+            Condition::RelayUnanswered => "relays unanswered",
         }
     }
 }
@@ -201,6 +205,11 @@ pub struct Health {
     /// database (it is kept there, so a restart does not end it).
     code_lockout: Mutex<Option<Lockout>>,
     code_window_secs: u64,
+    /// Relay profile -> its posts in a row that got no reply, and when the
+    /// run started (in memory: a restart starts the count again).
+    relays: Mutex<BTreeMap<String, (u32, i64)>>,
+    /// Relay profile -> `alert_after_unanswered` (0: never).
+    relay_alert_after: BTreeMap<String, u32>,
 }
 
 /// What the watchdog knows about the approval classifier (or judge).
@@ -237,6 +246,12 @@ impl Health {
             classifier_alert_after: config.approval.alert_after_failures.max(1),
             code_lockout: Mutex::default(),
             code_window_secs: config.auth_codes.failure_window_secs,
+            relays: Mutex::default(),
+            relay_alert_after: config
+                .profiles
+                .iter()
+                .filter_map(|(n, p)| Some((n.clone(), p.relay.as_ref()?.alert_after_unanswered())))
+                .collect(),
         }
     }
 
@@ -277,6 +292,18 @@ impl Health {
         }
         c.failures = c.failures.saturating_add(1);
         c.last = kind;
+    }
+
+    /// A relay of `profile` got a reply: its run of unanswered posts ends.
+    pub fn relay_answered(&self, profile: &str) {
+        lock(&self.relays).remove(profile);
+    }
+
+    /// A relay of `profile` got no reply in its whole watch.
+    pub fn relay_unanswered(&self, profile: &str, now: i64) {
+        let mut r = lock(&self.relays);
+        let e = r.entry(profile.to_string()).or_insert((0, now));
+        e.0 = e.0.saturating_add(1);
     }
 
     pub fn config(&self) -> &AlertsConfig {
@@ -553,6 +580,31 @@ impl Health {
             }
         }
 
+        {
+            let r = lock(&self.relays);
+            let quiet: Vec<String> = r
+                .iter()
+                .filter(|(p, (n, _))| {
+                    self.relay_alert_after
+                        .get(*p)
+                        .is_some_and(|after| *after > 0 && n >= after)
+                })
+                .map(|(p, (n, since))| format!("{p}: {n} in a row over {}", human(now - since)))
+                .collect();
+            if !quiet.is_empty() {
+                out.insert(
+                    Condition::RelayUnanswered,
+                    format!(
+                        "Relayed recordings got no reply ({}). The agent at the other end may \
+                         have stopped taking requests from Ringmaster's bot (this relies on \
+                         behaviour that is not documented); check the channel in Slack and the \
+                         one-time instruction (docs/slack-relay.md). Clears on the next reply.",
+                        quiet.join("; ")
+                    ),
+                );
+            }
+        }
+
         if let Some(l) = *lock(&self.code_lockout)
             && now < l.until
         {
@@ -617,6 +669,13 @@ impl Health {
         gauge!("ringmaster_classifier_failures_in_a_row")
             .set(lock(&self.classifier).failures as f64);
         gauge!("ringmaster_judge_failures_in_a_row").set(lock(&self.judge).failures as f64);
+        {
+            let r = lock(&self.relays);
+            for p in self.relay_alert_after.keys() {
+                gauge!("ringmaster_relay_unanswered_in_a_row", "profile" => p.clone())
+                    .set(r.get(p).map_or(0, |(n, _)| *n) as f64);
+            }
+        }
         let active = self.active_alerts();
         gauge!("ringmaster_alerts_active").set(active.len() as f64);
         for c in Condition::ALL {

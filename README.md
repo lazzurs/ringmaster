@@ -75,6 +75,9 @@ Docker Compose.
 9. **Briefs** (optional). At a set time, a profile runs a fixed prompt with
    read-only tools ("today's calendar, tasks due, the weather"), no recording
    needed, and the reply arrives on ntfy (and the speaker) ([briefs](#briefs)).
+10. **Relays** (optional). A profile can forward what you said, as heard, to
+    an AI agent in a Slack channel instead of running the agent here, and
+    pass its replies back to you ([relays](#relays-slack)).
 
 Jobs are durable: a restart, a sleeping Mac, an API outage or a pending
 confirmation all resume from the last saved step.
@@ -311,6 +314,7 @@ Each can also be given as `<NAME>_FILE` pointing at a file.
 | the `approval.api_key_env` variable, if set | bearer token for the approval classifier server (a missing one is a warning; calls then go to you) |
 | the judge provider's key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, ... or its `api_key_env`) | needed when a profile uses the LLM judge (`judge` mode, or `shadow` with `shadow_backend = "judge"`); Ringmaster refuses to start without it, as for any provider in use |
 | any `token_env` named by an `[[mcp_servers]]` entry | bearer token for that MCP server |
+| any `token_env` named by a profile's `relay` | the Slack app's bot token (`xoxb-...`) for that [relay](#relays-slack); a missing one is a start-up warning, and that profile's recordings then fail with "not sent" and what you said |
 | any `code_env` named by an `[auth_codes.codes.<name>]` entry | the spoken authorisation code, e.g. `delta beta 5`; several spoken forms separated by `\|` (at most 5). Ringmaster refuses to start if a configured code has no value |
 
 ### Reference
@@ -411,7 +415,8 @@ Each can also be given as `<NAME>_FILE` pointing at a file.
 | `auth_codes.max_failures` / `auth_codes.failure_window_secs` | `3` / `600` | this many wrong codes within the window lock code actions out |
 | `auth_codes.lockout_secs` | `900` | how long the lockout lasts (it survives restarts and raises an alert) |
 | `[auth_codes.codes.<name>]` `code_env` | | environment variable (or `<VAR>_FILE`) holding the code; never the code itself |
-| `[profiles.<name>]` `triggers`, `system_prompt`, `tools` | | gesture → prompt + tool allow-list (globs; `*/*` = all) |
+| `[profiles.<name>]` `triggers`, `system_prompt`, `tools` | | gesture → prompt + tool allow-list (globs; `*/*` = all); `system_prompt` is required unless the profile has a `relay` |
+| `[profiles.<name>]` `relay` | none (runs the agent) | `{ kind = "slack", channel = "C...", mention = "U...", token_env = "VAR" }`: forward the transcript to Slack instead of running the agent, and pass on the mentioned member's thread replies; also `await_reply_secs` (`300`, 0-3600), `confirm` (`false`: ask Approve/Deny first), `alert_after_unanswered` (`3`, 0 = never), `api_base_url`. A relay profile takes no `system_prompt`, `tools`, `provider`, `model`, `effort`, `max_iterations`, `approval_mode` or `require`; see [Relays](#relays-slack) |
 | `[profiles.<name>]` `keywords` | `[]` | words or phrases that choose this profile when said anywhere in the transcript (whole words; the longest wins, then the profile written first); see [Keywords](#keywords) |
 | `[profiles.<name>]` `keyword_gestures` | `[]` | the gestures on which `keywords` may switch a recording to this profile; empty: they switch nothing |
 | `[profiles.<name>]` `provider`, `model`, `effort`, `max_iterations`, `job_max_age_secs` | | per-profile overrides; a profile with a `provider` other than the default needs a `model` (here or in `[llm.<provider>]`) |
@@ -741,7 +746,9 @@ max_delay_secs = 300                    # not spoken this long after the recordi
   tap Approve is spoken), an error, a "delayed" or "not saved" message,
   "I didn't catch anything", a capture whose save could not be verified, or
   Ringmaster's notes (unavailable servers, auto-approved actions, actions
-  authorised by a spoken code). When a reply asks you something
+  authorised by a spoken code). A [relay](#relays-slack) profile in
+  `profiles` has each reply it passes on spoken (the "sent", "no reply" and
+  "not sent" notices are not). When a reply asks you something
   ([follow-ups](#follow-ups)), the question is spoken and the "(Waiting for
   your answer until 14:05.)" note stays on ntfy. Links and markdown are
   left out, list lines become sentences, and authorisation code words are
@@ -967,6 +974,54 @@ Briefs are counted in `ringmaster_briefs_total{outcome}` (`queued`,
 `manual`, `skipped`, `refused`, `expired`). Skipping on a day off (an
 out-of-office in the calendar) is not built in; the prompt can ask the
 model to keep it to one line on such days.
+
+## Relays (Slack)
+
+A profile with `relay` sends what you said, exactly as heard, to a chat
+destination instead of running Ringmaster's agent, and passes the replies
+back to you. The only destination so far is a Slack channel: built for an
+always-on AI agent that lives in Slack as an app (an OpenAI ChatGPT agent,
+"Dot", for one), which has no API of its own to send it work.
+
+```toml
+[profiles.assistant]
+triggers = []
+keywords = ["sage"]                      # the agent's name
+keyword_gestures = ["double-click-hold"]
+relay = { kind = "slack", channel = "C0123456789", mention = "U0123456789",
+          token_env = "SLACK_BOT_TOKEN", await_reply_secs = 300 }
+```
+
+"Sage, what's on my calendar tomorrow?" on the command gesture is then
+posted in the channel as `<@U0123456789> Sage, what's on my calendar
+tomorrow?` with the app's bot token; nothing else changes. You get a quiet
+"sent" notification, then one notification per reply the mentioned member
+writes in the post's thread, until `await_reply_secs` is over (an
+acknowledgement and the answer both reach you), or "no reply" with what you
+said. Replies are spoken too if the profile is in `[reply.speech]`
+`profiles`. With [follow-ups](#follow-ups) on, saying the name again within
+the window posts in the same thread.
+
+* **Waiting takes no worker slot**: between looks at the thread the job is
+  back in the queue, and a restart resumes the watch. Looks start every 3
+  seconds and slow down to once a minute (about 17 in 5 minutes); a Slack
+  rate limit (`429`, `Retry-After`) is respected.
+* **Nothing is lost**: a post Slack refuses (token, scopes, channel)
+  fails at once with "not sent", the reason and every word you said;
+  network trouble is retried with back-off, 4 tries in all.
+* **It relies on undocumented behaviour**: only a **bot token** post in a
+  **channel** reaches such an agent (a DM, or a user-token post, is ignored
+  by it), and the agent must have been told once to take requests from the
+  bot. If that changes, every relay says "no reply", and
+  `alert_after_unanswered` (3) in a row raise an alert.
+* **Privacy**: the transcript goes to Slack and to the agent's vendor. The
+  agent's name as a keyword captures every recording that says it, so
+  avoid a common word or a person's name, and add the name to
+  `stt.vocabulary`.
+
+Setup (Slack app, scopes `chat:write` and `groups:history`, the private
+channel, the one-time instruction, finding the ids), reply matching,
+follow-up threads and failure handling: [docs/slack-relay.md](docs/slack-relay.md).
 
 ## Cloudflare Tunnel and Access
 
@@ -1512,7 +1567,15 @@ switched to another profile are counted in
 schedules in `ringmaster_schedules_total{outcome}` (`created`,
 `cancelled`, `fired`, `late`, `dropped`), and briefs in
 `ringmaster_briefs_total{outcome}` (`queued`, `manual`, `skipped`,
-`refused`, `expired`).
+`refused`, `expired`). [Relays](#relays-slack) count posts in
+`ringmaster_relay_posts_total{profile,outcome}` (`posted`, `follow_up`,
+`failed`, `declined`), replies in `ringmaster_relay_replies_total{profile}`,
+watches without a reply in `ringmaster_relay_unanswered_total{profile}`,
+looks at threads in `ringmaster_relay_polls_total{profile}` and Slack
+errors in `ringmaster_relay_errors_total{profile,op,kind}`; jobs end as
+`relayed`, `no_reply`, `relay_unreadable` or `declined` in
+`ringmaster_jobs_total`, and a relay waiting for its next look is not
+counted there.
 
 Health gauges (refreshed by the watchdog and on every scrape):
 `ringmaster_db_healthy` (0/1), `ringmaster_db_errors_total{class}`,
@@ -1522,7 +1585,8 @@ Health gauges (refreshed by the watchdog and on every scrape):
 `ringmaster_watchdog_heartbeat_age_seconds`, `ringmaster_alerts_active`,
 `ringmaster_alert_active{condition}`,
 `ringmaster_classifier_failures_in_a_row`,
-`ringmaster_judge_failures_in_a_row`, `ringmaster_blocking_tasks{kind}`
+`ringmaster_judge_failures_in_a_row`,
+`ringmaster_relay_unanswered_in_a_row{profile}`, `ringmaster_blocking_tasks{kind}`
 (decodes and audio writes in progress), `ringmaster_mcp_sessions` and
 `ringmaster_tokio_alive_tasks`. A steady rise in the last three is a leak.
 
@@ -1542,6 +1606,7 @@ A watchdog task, independent of the worker, checks every
 | blocking work stuck | a decode (or an audio write) has not returned `overrun_margin_secs` after its limit |
 | approval classifier failing | `approval.alert_after_failures` classifications in a row got no verdict (the calls went to you); never affects `/healthz` |
 | approval judge failing | `approval.alert_after_failures` judge requests in a row got no usable verdict (timeout, provider error, unparseable reply, refusal; the calls went to you); never affects `/healthz` |
+| relays unanswered | a relay profile's last `alert_after_unanswered` posts (3) got no reply: the agent at the other end may have stopped taking requests from the bot; profile names and counts only; cleared by the next reply; the count restarts with the service; never affects `/healthz` |
 | authorisation codes locked out | `auth_codes.max_failures` wrong codes within `failure_window_secs`; `code` actions are refused for `lockout_secs`. The alert gives the count, never the words; never affects `/healthz` |
 
 Each problem gets one alert when it starts, a reminder every `reminder_secs`
@@ -1633,6 +1698,11 @@ scheduled it: a schedule missed by more than its limit), `brief_queued`
 `brief_skipped` and `brief_refused` (no job: a brief missed by too much, a
 manual request the service would not run), `brief_tools_withheld` (tools
 the brief's profile has but that are not read-only or never `allow`),
+`relay_posted` (a [relay](#relays-slack): the thread, the post, its
+`place` in the thread, the text posted), `relay_post_failed` (`kind`,
+`error`, `attempt`), `relay_reply` (each reply passed on: `ts`, `text`,
+`edited`), `relay_no_reply`, `relay_unreadable`, `relay_handed_over` (a
+follow-up took the thread over), `relay_finished`,
 `retry_scheduled`, `job_finished` / `job_failed`, and `job_quarantined` for
 a queued job that could no longer be read. `jobs.follows`,
 `jobs.conversation`, `jobs.replied_at_ms` and `jobs.follow_up_until_ms`
@@ -1644,6 +1714,9 @@ run (`requested`, then `queued`, `refused`, `expired` or `withdrawn`);
 `jobs.brief_run_id` marks the brief jobs. `jobs.profile` is the profile
 that ran (after a keyword or a follow-up), `deliveries.profile` the
 gesture's, and `jobs.profile_keyword` the keyword that switched it.
+`jobs.relay_state` holds a relay job's progress (JSON), `jobs.relay_thread`
+its Slack thread (`<channel>/<thread ts>`) and `jobs.relay_seq` its place
+in it (0: it started the thread).
 
 The image has no shell; copy the database out to query it:
 

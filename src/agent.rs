@@ -1794,9 +1794,6 @@ impl Agent {
         judgements: &[Judgement],
         note: Option<&str>,
     ) -> Result<(), AgentError> {
-        let token_bytes: [u8; 32] = rand::random();
-        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token_bytes);
-        let token_hash = hash_token(&token);
         let lines: Vec<String> = calls
             .iter()
             .filter(|c| c.action == CallAction::Confirm)
@@ -1832,6 +1829,48 @@ impl Agent {
         if let Some(note) = note {
             summary.push_str(&format!("\n{note}"));
         }
+        let flagged = mode == ApprovalMode::Classifier
+            && judgements.iter().any(|j| j.outcome == Judged::Unsafe);
+        let doubted = mode == ApprovalMode::Judge
+            && judgements.iter().any(|j| j.outcome == Judged::Uncertain);
+        let title = if flagged {
+            "Ringmaster: approve? (flagged by the classifier)"
+        } else if doubted {
+            "Ringmaster: approve? (judge unsure)"
+        } else {
+            "Ringmaster: approve?"
+        };
+        self.ask_human(
+            job,
+            summary,
+            title,
+            json!({
+                "approval_mode": mode.as_str(),
+                "approval_backend": backend.map(ApprovalBackend::as_str),
+                "judgements": judgements,
+            }),
+        )
+        .await
+    }
+
+    /// Park `job` for an Approve/Deny decision on ntfy: a single-use token
+    /// (stored hashed) valid for `agent.confirmation_ttl_secs`, the job set
+    /// to `awaiting_confirmation` (it takes no slot), a
+    /// `confirmation_requested` audit row (`summary`, `expires_at` and
+    /// `audit`'s fields) and the notification. The decision requeues the
+    /// job (`Db::decide`, `Db::expire_confirmations`); read it with
+    /// `Db::latest_decision`. Used by tool calls and by relays
+    /// (`relay.confirm`).
+    pub(crate) async fn ask_human(
+        &self,
+        job: &Job,
+        summary: String,
+        title: &str,
+        audit: Value,
+    ) -> Result<(), AgentError> {
+        let token_bytes: [u8; 32] = rand::random();
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token_bytes);
+        let token_hash = hash_token(&token);
         let ttl = self.config.agent.confirmation_ttl_secs as i64;
         let expires_at = crate::db::now() + ttl;
         self.db
@@ -1840,18 +1879,11 @@ impl Agent {
         self.db
             .set_status(job.id, JobStatus::AwaitingConfirmation)
             .await?;
-        self.audit(
-            job,
-            "confirmation_requested",
-            json!({
-                "summary": summary,
-                "expires_at": expires_at,
-                "approval_mode": mode.as_str(),
-                "approval_backend": backend.map(ApprovalBackend::as_str),
-                "judgements": judgements,
-            }),
-        )
-        .await;
+        let mut detail = json!({ "summary": summary, "expires_at": expires_at });
+        if let (Some(d), Value::Object(extra)) = (detail.as_object_mut(), audit) {
+            d.extend(extra);
+        }
+        self.audit(job, "confirmation_requested", detail).await;
         let base = self
             .config
             .server
@@ -1865,18 +1897,8 @@ impl Agent {
             deny_url: base.as_ref().map(|b| format!("{b}/confirm/{token}/deny")),
             view_url: base.as_ref().map(|b| format!("{b}/confirm/{token}")),
         };
-        let flagged = mode == ApprovalMode::Classifier
-            && judgements.iter().any(|j| j.outcome == Judged::Unsafe);
-        let doubted = mode == ApprovalMode::Judge
-            && judgements.iter().any(|j| j.outcome == Judged::Uncertain);
         let n = Notification {
-            title: if flagged {
-                "Ringmaster: approve? (flagged by the classifier)".into()
-            } else if doubted {
-                "Ringmaster: approve? (judge unsure)".into()
-            } else {
-                "Ringmaster: approve?".into()
-            },
+            title: title.into(),
             body: format!("{summary}\n(expires in {} min)", ttl / 60),
             kind,
         };
@@ -3138,6 +3160,7 @@ mod tests {
             job_max_age_secs: None,
             approval_mode: None,
             require: None,
+            relay: None,
         };
         assert_eq!(
             system_prompt(&config, &profile),

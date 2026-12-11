@@ -25,6 +25,10 @@ POST /webhook (HMAC-signed multipart) -> SQLite job queue -> worker
      due schedules become jobs of the same queue (`[schedule]`)
   -> optionally `[[briefs]]`: at a set time a profile runs a fixed prompt
      with read-only tools; the worker loop queues it as an ordinary job
+  -> or, for a relay profile (`relay` in `[profiles.<name>]`), no LLM at
+     all: the transcript is posted to Slack and the mentioned member's
+     thread replies come back through ntfy (the job waits in the queue
+     between looks)
 ```
 
 Jobs are durable: the conversation is saved after every step, so restarts,
@@ -36,13 +40,16 @@ outages and pending confirmations resume where they stopped.
 |---|---|---|
 | `src/main.rs` | CLI: `serve`, `healthcheck`, `check-config`, `eval`, `brief run`; logging setup; the runtime (built by hand so `shutdown_timeout` drops stuck blocking threads) | new subcommands, `check-config` output |
 | `src/lib.rs` | `serve()`: wires config, secrets, DB (`open_db` retries and alerts instead of exiting), notifier and alert notifier, LLMs, MCP backend, worker, watchdog, HTTP; `run_service()`: runs them and shuts down within `server.shutdown_grace_secs` | start-up wiring, shutdown |
-| `src/health.rs` | `Health` (heartbeats, jobs in flight, failures, `BlockingTracker`, gauges, `/healthz` reasons, classifier/judge failure counts), `Condition`s, `AlertBook` (debounce, `alerts.json`), `Alerter`, `Watchdog` | alerts, health, gauges |
-| `src/config.rs` | TOML structs (`deny_unknown_fields`), defaults, validation, `Secrets::from_env`, `secret_from_env`, `mcp_headers`, provider resolution (`provider_settings`, `profile_llm`, `judge_llm`, `required_providers`), approval modes and backends (`ApprovalMode`, `ApprovalBackend`, `JudgeConfig`), `FollowUpConfig`, `SpeechConfig` (`[reply.speech]`, `is_entity_id`, `parse_quiet_hours`), `ScheduleConfig` (`[schedule]`; the reserved `[[mcp_servers]]` name), `BriefConfig` (`[[briefs]]`; `prune_briefs` keeps the good ones in `valid_briefs`, `Config::brief`), profile keywords (`ProfileConfig::keywords`/`keyword_gestures`, `validate_keywords`, `profile_order` from the TOML spans, `profiles_in_order`, `in_order`, `keyword_route`, `profiles_from_toml` for the eval) | any config key |
+| `src/health.rs` | `Health` (heartbeats, jobs in flight, failures, `BlockingTracker`, gauges, `/healthz` reasons, classifier/judge failure counts, relay no-reply runs), `Condition`s, `AlertBook` (debounce, `alerts.json`), `Alerter`, `Watchdog` | alerts, health, gauges |
+| `src/config.rs` | TOML structs (`deny_unknown_fields`), defaults, validation, `Secrets::from_env`, `secret_from_env`, `mcp_headers`, provider resolution (`provider_settings`, `profile_llm`, `judge_llm`, `required_providers`), approval modes and backends (`ApprovalMode`, `ApprovalBackend`, `JudgeConfig`), `FollowUpConfig`, `SpeechConfig` (`[reply.speech]`, `is_entity_id`, `parse_quiet_hours`), `ScheduleConfig` (`[schedule]`; the reserved `[[mcp_servers]]` name), `BriefConfig` (`[[briefs]]`; `prune_briefs` keeps the good ones in `valid_briefs`, `Config::brief`), profile keywords (`ProfileConfig::keywords`/`keyword_gestures`, `validate_keywords`, `profile_order` from the TOML spans, `profiles_in_order`, `in_order`, `keyword_route`, `profiles_from_toml` for the eval), relays (`RelayConfig`, `SlackRelayConfig`, `ProfileConfig::is_relay`, `validate_relay_profile`) | any config key |
 | `src/http.rs` | axum router: webhook, `/confirm/*`, `/healthz` (in-memory health + bounded ping), `/metrics` (refreshes health gauges) | routes |
 | `src/webhook.rs` | webhook handler (bounded by `STORE_TIMEOUT`): version, signature, refuse while the DB is corrupt, dedupe, multipart, audio write (`io_permits`), delivery + job insert | webhook behaviour |
 | `src/signature.rs` | HMAC-SHA256 signing string and constant-time verify | signature format |
-| `src/db.rs` | SQLite schema (`MIGRATION_1`, `SCHEMA_VERSION`), queue (atomic claim, quarantine of unreadable jobs, requeue of orphaned `running` jobs, `defer`), confirmations, audit log, retention, follow-up links (`link_follow_up`, `Link`, `LinkRules`, `set_reply`), schedules (`MIGRATION_4`, `create_schedule`, `cancel_schedule`, `due_schedules`, `fire_schedule`, `drop_schedule`, `Job::schedule`, `next_due` with schedules), briefs (`MIGRATION_5`: `brief_runs`, `jobs.brief_run_id`; `brief_done`, `fire_brief`, `skip_brief`, `request_brief`, `requested_briefs`, `queue_requested_brief`, `close_brief_request`, `Job::brief`), keyword routing (`MIGRATION_6`: `jobs.profile_keyword`; `route_by_keyword`, `Job::keyword`); `DbStatus` (every statement's error class), `health_check` (fresh-connection `quick_check` + write probe), `queue_stats` | persistence, migrations, DB health |
+| `src/db.rs` | SQLite schema (`MIGRATION_1`, `SCHEMA_VERSION`), queue (atomic claim, quarantine of unreadable jobs, requeue of orphaned `running` jobs, `defer`), confirmations, audit log, retention, follow-up links (`link_follow_up`, `Link`, `LinkRules`, `set_reply`), schedules (`MIGRATION_4`, `create_schedule`, `cancel_schedule`, `due_schedules`, `fire_schedule`, `drop_schedule`, `Job::schedule`, `next_due` with schedules), briefs (`MIGRATION_5`: `brief_runs`, `jobs.brief_run_id`; `brief_done`, `fire_brief`, `skip_brief`, `request_brief`, `requested_briefs`, `queue_requested_brief`, `close_brief_request`, `Job::brief`), keyword routing (`MIGRATION_6`: `jobs.profile_keyword`; `route_by_keyword`, `Job::keyword`), relays (`MIGRATION_7`: `jobs.relay_state`, `relay_thread`, `relay_seq`; `save_relay`, `relay_wait`, `set_relay_thread`, `claim_relay_thread`, `latest_relay_thread`, `relay_successors`, `Job::relay`); `DbStatus` (every statement's error class), `health_check` (fresh-connection `quick_check` + write probe), `queue_stats` | persistence, migrations, DB health |
 | `src/worker.rs` | job loop: one task per job (`InFlight`, up to `worker_concurrency`), attempt deadline, panic isolation, max age, transcribe, keyword routing (`Worker::route_by_keyword`, `max_age_before_routing`, `keyword_note`), follow-up check (`Agent::follow_up`, deferral while waiting), run agent, retry with back-off, notify, audio retention, the spoken reply after a finished job (`Worker::speak`, outside the attempt deadline), due schedules (`fire_schedules`, `late_limit`; reminder jobs delivered in `process`, `late_note`), briefs (`fire_briefs`, `run_requested_briefs`, `next_brief_due`; a brief's `max_age` is its `max_late_secs`) | job lifecycle |
+| `src/relay/mod.rs` | relays: `Transport` trait, `TransportError`, `Relays` (profile -> `Relay`, built by `from_config` with the tokens), `RelayState`/`Stage`/`Seen` (persisted in `jobs.relay_state`), `transcript_text`, `slack_escape`, `plain_text`, `poll_delay`, `ts_cmp`, `sort_replies` (author match, thread partition, settling) | relay behaviour, new transports |
+| `src/relay/slack.rs` | Slack transport: `chat.postMessage`, `conversations.replies` (pages), error codes to `TransportError` with hints (`classify`), `Retry-After`, `Message::author` | Slack API details |
+| `src/relay/job.rs` | a relay job's life as `impl Worker`: `relay_start` (confirm or post), `relay_resume` (by `Stage`), `relay_post` (follow-up thread via `relay_thread_for`, bounded tries), `relay_poll` (successors, last look, rate limits, no reply), `relay_deliver`, `relay_end` | relay job flow |
 | `src/stt.rs` | whisper-server client and fallback chain | transcription |
 | `src/keywords.rs` | choosing the profile by a spoken keyword: `route` (longest keyword, then config order; only profiles that `listens_on` the gesture), `sentences` (normalised words per sentence, code markers out), `said`, `phrase` | keyword matching |
 | `src/audio.rs` | M4A (AAC-LC) to 16 kHz mono WAV in pure Rust (symphonia + hound); `Budget` (deadline and duration checked in the decode loop) and `Decoder` (size cap, semaphore, timeout; `with_fn` for tests) | audio decoding |
@@ -79,6 +86,7 @@ outages and pending confirmations resume where they stopped.
 | `deploy/docker-compose.example.yml` | reference deployment (ringmaster, cloudflared, MCP servers on an internal network) | deployment changes |
 | `docs/mac-transcription.md` | whisper.cpp setup on the Mac | STT setup |
 | `docs/mac-shieldstral.md` | llama.cpp `llama-server` with Shieldstral on the Mac | classifier setup |
+| `docs/slack-relay.md` | relay setup: Slack app, scopes, channel, one-time instruction, ids, why bot token + channel, privacy, failure table | relay docs |
 | `config.example.toml` | complete commented example config | every config change |
 
 ## Setup and checks
@@ -201,7 +209,8 @@ outages and pending confirmations resume where they stopped.
    `MIGRATION_3` (follow-ups: `jobs.replied_at_ms`, `follow_up_until_ms`,
    `conversation`, `follows`) or `MIGRATION_4` (the `schedules` table,
    `jobs.schedule_id`) or `MIGRATION_5` (`brief_runs`,
-   `jobs.brief_run_id`) or `MIGRATION_6` (`jobs.profile_keyword`); each is
+   `jobs.brief_run_id`) or `MIGRATION_6` (`jobs.profile_keyword`) or
+   `MIGRATION_7` (`jobs.relay_state`, `relay_thread`, `relay_seq`); each is
    one transaction including the `user_version` bump.
 8. **Webhook verification and dedupe** (`src/webhook.rs`, `src/signature.rs`):
    - Version header must be `1`; the HMAC covers
@@ -470,7 +479,10 @@ outages and pending confirmations resume where they stopped.
     `Worker::handle`/`Worker::speak`, `Agent::run`/`spoken_text`).
     - Off unless `reply.speech.enabled`. Only `AgentOutcome::Final` replies
       of jobs that ended `done`, of a profile in `reply.speech.profiles`,
-      are spoken, after `finish` has stored the result and sent ntfy.
+      are spoken, after `finish` has stored the result and sent ntfy. A
+      relay profile's replies passed on in a look are spoken after that
+      look (outcomes `waiting` and `relayed`, invariant 21), never its
+      notices.
       The text is the model's last assistant message (`Agent::spoken_text`),
       never Ringmaster's notes (unavailable, auto-approved, code, follow-up
       window), confirmation requests, errors, or a capture with
@@ -643,6 +655,56 @@ outages and pending confirmations resume where they stopped.
       obviously fake; the `.gitleaks.toml` allowlist stays as narrow as
       `PRIVATE_IPV4_ALLOWED` (see "Setup and checks").
 
+21. **A relay never runs a model, never holds a slot while it waits, and
+    never loses what was said** (`src/relay/`, `Worker::process`/`fail`,
+    `Config::validate`).
+    - A profile with `relay` runs no LLM: `Worker::process` hands a new job
+      (after transcription, code stripping, keyword routing and the max-age
+      check) to `relay_start`, and a job with `Job::relay` set to
+      `relay_resume` before any age check (posting re-checks the max age).
+      Validation refuses the agent's keys on a relay profile
+      (`validate_relay_profile`), a relay in `schedule.profiles` or as a
+      brief's profile, bad ids, a bad `token_env` name and a missing one;
+      agent profiles still need `system_prompt`. Relay profiles need no
+      provider key (`used_providers`).
+    - What is posted is the stripped transcript (`transcript_text`: code
+      markers and `[redacted]` out, one line), Slack-escaped, after the
+      mention (`Relay::message`). Never rephrased.
+    - The token comes from `token_env`/`_FILE` (`Relays::from_config`; a
+      missing one is a start-up warning and those posts fail permanently),
+      is held only as a sensitive `Authorization` header, never follows a
+      redirect, and Slack error text goes through `redact_credentials`.
+    - Waiting is `Db::relay_wait` (state saved, status `queued`, attempt
+      not counted, next look by `poll_delay`): no slot, restart-safe. Each
+      look is bounded by the HTTP timeouts and the attempt deadline.
+      `handle` skips metrics for `waiting` but speaks replies.
+    - Posting: `Permanent` Slack errors fail at once; others are
+      `JobError::Transient` until `MAX_POST_ATTEMPTS` (4, counted in
+      `RelayState::post_attempts`), then permanent. `Worker::fail` sends
+      "Ringmaster: not sent" with the whole transcript for any failure of
+      a relay job that has no `post`. Posts are at-least-once.
+    - Watching: only messages after the job's post and before the next
+      post in the thread (`relay_successors`: later places; a place being
+      posted makes the watcher wait `HANDOVER_WAIT_SECS`) written by
+      `mention` (`Incoming::author`: `user`, else `bot_profile.user_id`)
+      are passed on, once settled (`sort_replies`). A rate limit waits
+      `Retry-After`; a permanent read error, or 3 failed last looks, ends
+      with "replies unreadable"; no reply ends with "no reply" and
+      `Health::relay_unanswered` (`Condition::RelayUnanswered` after
+      `alert_after_unanswered` in a row, cleared by `relay_answered`; in
+      memory; counts and profile names only).
+    - Follow-ups (`[agent.follow_up]` on): a relay job of the same profile
+      recorded within `window_secs` of the latest thread's last activity,
+      below `max_follow_ups`, not starting with a new-request phrase,
+      claims the next place (`claim_relay_thread`, before posting) and
+      posts in that thread. A failed post gives the place up. A relay never
+      continues an agent conversation and agent jobs never link to relays
+      (relays set no `replied_at_ms`).
+    - `RelayState` fields are `serde(default)` (invariant 7).
+    - Tests: the relay tests at the end of `tests/pipeline.rs` (`FakeSlack`,
+      `relay_harness`, `look`, `watch_over`), `src/relay/mod.rs`,
+      `src/relay/slack.rs`, the relay config tests in `src/config.rs`.
+
 Other behaviour to keep: `GET /confirm/*` never changes state; confirmation
 tokens are 256-bit, stored hashed (`hash_token`), single use, and expire after
 `confirmation_ttl_secs` (no answer counts as deny). Jobs older than
@@ -694,6 +756,12 @@ tokens are 256-bit, stored hashed (`hash_token`), single use, and expire after
   For a dead endpoint, bind `std::net::TcpListener` to `127.0.0.1:0`, take
   the port and drop the listener, as `dead_server()` in `tests/pipeline.rs`
   and `unreachable_server_is_transient` in `src/stt.rs` do.
+- Relays: `relay_harness(relay_extra, agent, extra)` starts a `FakeSlack`
+  (a stateful wiremock responder: `posts`, `reads`, `reply`, `fail_next`)
+  and a relay profile `assistant` chosen by "sage" on the command gesture;
+  the harness gives every relay the invented `SLACK_TOKEN`. Drive looks
+  with `look(h, id)` (makes the job due, ticks) and end a watch with
+  `watch_over`. A fresh reply needs two looks (settling).
 - Unit tests live next to the code in `#[cfg(test)] mod tests`.
 - New behaviour needs a test that fails without the change.
 
