@@ -124,6 +124,7 @@ impl ModelSpec {
             approval_mode: None,
             require: None,
             relay: None,
+            failover: Vec::new(),
         };
         let choice = config
             .profile_llm(Some(&profile))

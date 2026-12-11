@@ -346,6 +346,34 @@ async fn run(cli: Cli) -> ExitCode {
                                 .unwrap_or_default()
                         );
                     }
+                    if let Ok(chain) = c.llm_chain(p) {
+                        for e in chain.iter().skip(1) {
+                            println!(
+                                "    failover {}: {} {} at {}{}",
+                                e.name,
+                                e.choice.provider,
+                                e.choice.model,
+                                ringmaster::config::display_url(&e.settings.base_url),
+                                match (&e.key, &e.settings.api_key_env) {
+                                    (_, Some(v)) => format!(" (key from {v})"),
+                                    (ringmaster::config::EndpointKey::None, None) => {
+                                        " (no key)".to_string()
+                                    }
+                                    _ => String::new(),
+                                }
+                            );
+                            if e.key == ringmaster::config::EndpointKey::None
+                                && e.choice.provider.needs_key()
+                            {
+                                eprintln!(
+                                    "warning: profile {name}: failover {}: its base_url is not \
+                                     [llm.{}]'s, so the provider's API key is not sent there; set \
+                                     api_key_env on the entry if that server needs a key",
+                                    e.name, e.choice.provider
+                                );
+                            }
+                        }
+                    }
                     if let Some(r) = &p.require {
                         println!(
                             "    requires a {} call that met its criteria; fallback: {}",

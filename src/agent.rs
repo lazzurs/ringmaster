@@ -15,6 +15,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tracing::Instrument;
 
 use crate::authcode::{AuthCodes, CodeAuth};
 use crate::capture::{self, CaptureLog, Check, FallbackProgress, Requirement, SavedCall};
@@ -24,7 +25,7 @@ use crate::config::{
 };
 use crate::db::{Db, Job, JobStatus, Link, LinkRules};
 use crate::judge::{Judge, JudgeError};
-use crate::llm::{ChatModel, ChatRequest, LlmError, Llms, Provider, StopKind, ToolResult};
+use crate::llm::{ChatModel, ChatRequest, LlmError, Llms, Provider, StopKind, ToolResult, Turn};
 use crate::notify::{Kind, Notification, Notifier};
 use crate::policy::{Policies, Policy, ToolFilter};
 use crate::schedule;
@@ -1068,9 +1069,10 @@ impl Agent {
         }
 
         let max_iterations = self.config.max_iterations(profile);
-        let (response_kind, error_kind) = llm.audit_kinds();
-
         loop {
+            // A failover before the first reply may have moved the job to
+            // another provider.
+            let llm = self.llms.get(state.provider);
             // A crash between storing the model's reply and its tool results
             // leaves an unanswered assistant turn: answer it now.
             if let Some(last) = state.messages.last()
@@ -1093,15 +1095,9 @@ impl Agent {
             }
 
             state.iterations += 1;
-            let result = llm
-                .complete(&ChatRequest {
-                    model: &state.model,
-                    system: &state.system,
-                    effort: &state.effort,
-                    tools: &state.tools,
-                    messages: &state.messages,
-                })
-                .await;
+            let result = self.complete(job, state).await;
+            let llm = self.llms.get(state.provider);
+            let (response_kind, error_kind) = llm.audit_kinds();
             let turn = match result {
                 Ok(t) => t,
                 Err(LlmError::Transient(e)) => {
@@ -1175,6 +1171,64 @@ impl Agent {
                 }
             }
         }
+    }
+
+    /// One model request for the job: through the profile's failover
+    /// chain when it has one that can take it (`src/llm/failover.rs`),
+    /// otherwise the provider's client as always. A failover before the
+    /// first reply can move the job to another endpoint's provider, model
+    /// and effort; that is saved with the reply.
+    async fn complete(&self, job: &Job, state: &mut AgentState) -> Result<Turn, LlmError> {
+        let req = ChatRequest {
+            model: &state.model,
+            system: &state.system,
+            effort: &state.effort,
+            tools: &state.tools,
+            messages: &state.messages,
+        };
+        let Some(chain) = self
+            .llms
+            .chain(&job.profile)
+            .filter(|c| c.serves(state.provider, &req))
+        else {
+            return self.llms.get(state.provider).complete(&req).await;
+        };
+        let result = chain
+            .complete(self.llms.cooldowns(), state.provider, &req)
+            .instrument(tracing::info_span!("llm_failover", job = job.id))
+            .await;
+        let failures = match &result {
+            Ok(s) => &s.failures,
+            Err(f) => &f.failures,
+        };
+        for f in failures {
+            self.audit(
+                job,
+                "llm_failover",
+                json!({ "endpoint": f.endpoint, "error": f.error }),
+            )
+            .await;
+        }
+        let served = result.map_err(|f| f.error)?;
+        if let Some(start) = served.start {
+            tracing::warn!(
+                job = job.id,
+                endpoint = %served.endpoint,
+                from = %state.provider,
+                provider = %start.provider,
+                model = %start.model,
+                "job continues on a failover endpoint's provider and model"
+            );
+            state.provider = start.provider;
+            state.model = start.model;
+            state.effort = start.effort;
+            state.messages = start.messages;
+        }
+        let mut turn = served.turn;
+        if let Some(audit) = turn.audit.as_object_mut() {
+            audit.insert("endpoint".into(), json!(served.endpoint));
+        }
+        Ok(turn)
     }
 
     async fn start(
@@ -3161,6 +3215,7 @@ mod tests {
             approval_mode: None,
             require: None,
             relay: None,
+            failover: Vec::new(),
         };
         assert_eq!(
             system_prompt(&config, &profile),

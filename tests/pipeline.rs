@@ -426,17 +426,21 @@ async fn harness_decoder(
         .mount(&claude_server)
         .await;
 
-    let mut config = Config::from_toml(config_text).unwrap();
+    // `{{llm_url}}` in the config (a failover endpoint) is the scripted
+    // server too.
+    let mut config =
+        Config::from_toml(&config_text.replace("{{llm_url}}", &claude_server.uri())).unwrap();
     config.server.data_dir = dir.path().to_path_buf();
     config.stt.primary_url = Some(whisper.uri());
     config.claude.api_base = claude_server.uri();
+    // Providers whose endpoint the test chose itself keep it.
     for p in [
         &mut config.llm.openai,
         &mut config.llm.mistral,
         &mut config.llm.openrouter,
         &mut config.llm.ollama,
     ] {
-        p.base_url = Some(claude_server.uri());
+        p.base_url.get_or_insert_with(|| claude_server.uri());
     }
     config.mcp_servers = servers(McpServerConfig {
         name: "home".into(),
@@ -8112,4 +8116,343 @@ async fn relay_watch_survives_a_crash_mid_look() {
     assert!(notes.iter().any(|n| n.body == "Yes."), "{notes:?}");
     assert_eq!(job_row(h, 1).0, "done");
     assert_eq!(r.slack.posts().len(), 1);
+}
+
+// ------------------------------------------------------------ LLM failover
+
+/// A URL nothing listens on (see the wiremock pooling gotcha).
+fn dead_url() -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("http://{}", l.local_addr().unwrap())
+}
+
+/// The capture config on a local OpenAI-compatible server at `primary`,
+/// with `failover` entries.
+fn failover_capture_config(require: &str, primary: &str, failover: &str) -> String {
+    let legacy = "[claude]\nmodel = \"claude-opus-5-5\"\neffort = \"low\"\nmax_retries = 0\n";
+    let config = capture_config("", require);
+    assert!(config.contains(legacy));
+    config
+        .replace(
+            legacy,
+            &format!(
+                "[claude]\nmax_retries = 0\n\n[llm.openai]\nmodel = \"local-capture\"\n\
+                 base_url = \"{primary}\"\nmax_retries = 0\n"
+            ),
+        )
+        .replace(
+            "system_prompt = \"Capture mode.\"\n",
+            &format!(
+                "system_prompt = \"Capture mode.\"\nprovider = \"openai\"\nfailover = [{failover}]\n"
+            ),
+        )
+}
+
+fn create_card_call() -> Value {
+    chat_tool_turn(
+        "call_c1",
+        "nextcloud__deck_create_card",
+        r#"{"stackId": 7, "title": "Gutters", "description": "sort the gutters", "confirm": true}"#,
+    )
+}
+
+async fn job_state(h: &Harness) -> Value {
+    let job = h.db.get_job(1).await.unwrap().unwrap();
+    serde_json::to_value(job.agent_state.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn failover_primary_down_the_backup_files_the_capture() {
+    let deck = start_deck(false, free_port()).await;
+    let config = failover_capture_config(
+        REQUIRE,
+        &dead_url(),
+        r#"{ name = "mac-b", base_url = "{{llm_url}}" }"#,
+    );
+    let h = capture_harness(
+        &config,
+        vec![create_card_call(), chat_final("Added: Gutters")],
+        &deck,
+    )
+    .await;
+    run_command(&h, "rec-fo-1", "single-click-hold").await;
+
+    let job = h.db.get_job(1).await.unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Done);
+    assert_eq!(cards(&deck).len(), 1);
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].body, "Added: Gutters");
+    // Both requests went to the backup: the primary failed once, then
+    // cooled down.
+    assert_eq!(h.claude_seen.lock().unwrap().len(), 2);
+    let failovers = audit_of(&h, "llm_failover").await;
+    assert_eq!(failovers.len(), 1, "{failovers:?}");
+    assert_eq!(failovers[0]["endpoint"], "primary");
+    let responses = audit_of(&h, "llm_response").await;
+    assert!(
+        responses.iter().all(|r| r["endpoint"] == "mac-b"),
+        "{responses:?}"
+    );
+    // The job keeps its provider and model.
+    let state = job_state(&h).await;
+    assert_eq!(state["provider"], "openai");
+    assert_eq!(state["model"], "local-capture");
+}
+
+#[tokio::test]
+async fn failover_primary_5xx_moves_on_at_once() {
+    let primary = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .set_body_json(json!({"error": {"message": "Loading model"}})),
+        )
+        .mount(&primary)
+        .await;
+    let deck = start_deck(false, free_port()).await;
+    let config = failover_capture_config(
+        REQUIRE,
+        &primary.uri(),
+        r#"{ name = "mac-b", base_url = "{{llm_url}}" }"#,
+    );
+    let h = capture_harness(
+        &config,
+        vec![create_card_call(), chat_final("Added: Gutters")],
+        &deck,
+    )
+    .await;
+    run_command(&h, "rec-fo-2", "single-click-hold").await;
+    assert_eq!(
+        h.db.get_job(1).await.unwrap().unwrap().status,
+        JobStatus::Done
+    );
+    assert_eq!(cards(&deck).len(), 1);
+    // Tried once (no retries), then left alone while it cools down.
+    assert_eq!(primary.received_requests().await.unwrap().len(), 1);
+    let failovers = audit_of(&h, "llm_failover").await;
+    assert!(
+        failovers[0]["error"].as_str().unwrap().starts_with("503"),
+        "{failovers:?}"
+    );
+}
+
+#[tokio::test]
+async fn failover_a_400_is_not_failed_over_and_tools_are_still_dropped() {
+    let backup = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_final("from the backup")))
+        .mount(&backup)
+        .await;
+    let config = config_with(
+        "[llm]\nprovider = \"openai\"\n\n[llm.openai]\nmodel = \"local-model\"\nmax_retries = 0\n",
+    )
+    .replace(
+        "system_prompt = \"Command mode.\"\n",
+        &format!(
+            "system_prompt = \"Command mode.\"\nfailover = [{{ name = \"mac-b\", base_url = \"{}\" }}]\n",
+            backup.uri()
+        ),
+    );
+    let h = harness_config(
+        &config,
+        vec![
+            json!({"__status": 400, "__body": {"error": {"type": "invalid_request_error", "message": "tools are not supported"}}}),
+            chat_final("I could not use the tools."),
+        ],
+        Some("turn on the kitchen light"),
+        |home| vec![home],
+    )
+    .await;
+    run_command(&h, "rec-fo-3", "double-click-hold").await;
+    assert_eq!(
+        h.db.get_job(1).await.unwrap().unwrap().status,
+        JobStatus::Done
+    );
+    // The primary got both requests: the 400, and the retry without tools.
+    let seen = h.claude_seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].get("tools").is_some());
+    assert!(seen[1].get("tools").is_none());
+    assert_eq!(audit_of(&h, "tools_dropped").await.len(), 1);
+    assert!(audit_of(&h, "llm_failover").await.is_empty());
+    assert!(backup.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failover_the_last_resort_takes_over_a_job_before_its_first_reply() {
+    let deck = start_deck(false, free_port()).await;
+    let config = failover_capture_config(
+        REQUIRE,
+        &dead_url(),
+        &format!(
+            r#"{{ name = "mac-b", base_url = "{}" }}, {{ name = "haiku", provider = "anthropic", model = "claude-haiku-5-5" }}"#,
+            dead_url()
+        ),
+    );
+    let h = capture_harness(
+        &config,
+        vec![
+            tool_use_turn(
+                "toolu_c1",
+                "nextcloud__deck_create_card",
+                json!({"stackId": 7, "title": "Gutters", "description": "sort the gutters", "confirm": true}),
+            ),
+            final_turn("Added: Gutters"),
+        ],
+        &deck,
+    )
+    .await;
+    run_command(&h, "rec-fo-4", "single-click-hold").await;
+
+    assert_eq!(
+        h.db.get_job(1).await.unwrap().unwrap().status,
+        JobStatus::Done
+    );
+    assert_eq!(cards(&deck).len(), 1);
+    let paths: Vec<Value> = meta(&h).iter().map(|m| m["path"].clone()).collect();
+    assert_eq!(paths, [json!("/v1/messages"), json!("/v1/messages")]);
+    let seen = h.claude_seen.lock().unwrap().clone();
+    assert_eq!(seen[0]["model"], "claude-haiku-5-5");
+    // The whole conversation is Claude's from the first message on.
+    assert_eq!(seen[0]["messages"][0]["content"][0]["type"], "text");
+    let state = job_state(&h).await;
+    assert_eq!(state["provider"], "anthropic");
+    assert_eq!(state["model"], "claude-haiku-5-5");
+    let failed: Vec<Value> = audit_of(&h, "llm_failover")
+        .await
+        .iter()
+        .map(|f| f["endpoint"].clone())
+        .collect();
+    assert_eq!(failed, [json!("primary"), json!("mac-b")]);
+    let responses = audit_of(&h, "claude_response").await;
+    assert_eq!(responses.len(), 2);
+    assert!(
+        responses.iter().all(|r| r["endpoint"] == "haiku"),
+        "{responses:?}"
+    );
+}
+
+#[tokio::test]
+async fn failover_never_moves_a_conversation_to_another_provider() {
+    // The primary answers the first request, then goes down; only the
+    // hosted last resort is left, and it may not take over mid-way.
+    let primary = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(create_card_call()))
+        .up_to_n_times(1)
+        .mount(&primary)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(502))
+        .mount(&primary)
+        .await;
+    let deck = start_deck(false, free_port()).await;
+    let config = failover_capture_config(
+        REQUIRE,
+        &primary.uri(),
+        r#"{ name = "haiku", provider = "anthropic", model = "claude-haiku-5-5" }"#,
+    );
+    let h = capture_harness(&config, vec![final_turn("never")], &deck).await;
+    run_command(&h, "rec-fo-5", "single-click-hold").await;
+
+    // The card exists; the job waits for its own model to come back.
+    assert_eq!(cards(&deck).len(), 1);
+    let job = h.db.get_job(1).await.unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Queued);
+    assert!(h.claude_seen.lock().unwrap().is_empty());
+    assert_eq!(primary.received_requests().await.unwrap().len(), 2);
+    assert_eq!(job_state(&h).await["provider"], "openai");
+}
+
+#[tokio::test]
+async fn failover_every_endpoint_down_retries_later_like_before() {
+    let deck = start_deck(false, free_port()).await;
+    let config = failover_capture_config(
+        &format!("{REQUIRE}{FALLBACK}"),
+        &dead_url(),
+        &format!(r#"{{ name = "mac-b", base_url = "{}" }}"#, dead_url()),
+    );
+    let h = capture_harness(&config, vec![chat_final("never")], &deck).await;
+    run_command(&h, "rec-fo-6", "single-click-hold").await;
+
+    // Transient, as an outage of a single endpoint is: back-off and a
+    // "delayed" notice, nothing filed yet, no "not saved".
+    let job = h.db.get_job(1).await.unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Queued);
+    assert!(cards(&deck).is_empty());
+    let notes = h.notes.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].body.contains("keep trying"), "{}", notes[0].body);
+    assert_eq!(audit_of(&h, "llm_failover").await.len(), 2);
+}
+
+#[tokio::test]
+async fn failover_a_permanent_error_on_the_backup_still_gets_the_capture_fallback() {
+    // The primary refuses the key (its own problem: failed over), the
+    // backup rejects the request: nothing was down, so the 400 stands, the
+    // retry without tools gets another, and the capture guarantee files the
+    // whole transcript.
+    let primary = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .set_body_json(json!({"error": {"message": "invalid api key"}})),
+        )
+        .mount(&primary)
+        .await;
+    let deck = start_deck(false, free_port()).await;
+    let config = failover_capture_config(
+        &format!("{REQUIRE}{FALLBACK}"),
+        &primary.uri(),
+        r#"{ name = "mac-b", base_url = "{{llm_url}}" }"#,
+    );
+    let bad = json!({"__status": 400, "__body": {"error": {"message": "bad request"}}});
+    let h = capture_harness(&config, vec![bad.clone(), bad], &deck).await;
+    run_command(&h, "rec-fo-7", "single-click-hold").await;
+
+    let job = h.db.get_job(1).await.unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Done);
+    assert_eq!(audit_of(&h, "tools_dropped").await.len(), 1);
+    let cards = cards(&deck);
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(cards[0]["description"], NOTE);
+    let notes = h.notes.take();
+    assert!(
+        notes[0].body.starts_with("Added by Ringmaster's fallback"),
+        "{}",
+        notes[0].body
+    );
+}
+
+#[tokio::test]
+async fn failover_a_last_resort_400_after_an_outage_keeps_the_tools() {
+    // The local server is off and the hosted last resort rejects the
+    // request: the job waits for its own endpoint. Its tools stay, it is
+    // not failed, and nothing is filed by the fallback yet.
+    let deck = start_deck(false, free_port()).await;
+    let config = failover_capture_config(
+        &format!("{REQUIRE}{FALLBACK}"),
+        &dead_url(),
+        r#"{ name = "haiku", provider = "anthropic", model = "claude-haiku-5-5" }"#,
+    );
+    let bad = json!({"__status": 400, "__body": {"type": "error", "error": {"type": "invalid_request_error", "message": "tools.0: bad schema"}}});
+    let h = capture_harness(&config, vec![bad], &deck).await;
+    run_command(&h, "rec-fo-8", "single-click-hold").await;
+
+    let job = h.db.get_job(1).await.unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Queued);
+    assert!(audit_of(&h, "tools_dropped").await.is_empty());
+    assert!(audit_of(&h, "capture_unverified").await.is_empty());
+    assert!(cards(&deck).is_empty());
+    let state = job_state(&h).await;
+    assert_eq!(state["provider"], "openai");
+    assert!(!state["tools"].as_array().unwrap().is_empty());
+    assert!(state["unavailable"].as_array().unwrap().is_empty());
+    let failed: Vec<Value> = audit_of(&h, "llm_failover")
+        .await
+        .iter()
+        .map(|f| f["endpoint"].clone())
+        .collect();
+    assert_eq!(failed, [json!("primary"), json!("haiku")]);
 }

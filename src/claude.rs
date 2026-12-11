@@ -48,6 +48,11 @@ impl ClaudeClient {
         self
     }
 
+    pub fn with_connect_timeout(mut self, d: Duration) -> Result<Self> {
+        self.transport = self.transport.with_connect_timeout(d)?;
+        Ok(self)
+    }
+
     pub fn has_key(&self) -> bool {
         self.api_key.is_some() || self.invalid_key
     }
