@@ -6,7 +6,7 @@
 
 FROM --platform=$BUILDPLATFORM tonistiigi/xx:1.10.0@sha256:40fe21f44bb8cddf1eb1226db190d0a984118f62ee02a91b77d99448d28264a6 AS xx
 
-FROM --platform=$BUILDPLATFORM rust:1.100-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS build
+FROM --platform=$BUILDPLATFORM rust:1.100-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS build
 COPY --from=xx / /
 RUN apt-get update \
  && apt-get install -y --no-install-recommends clang lld \
@@ -36,7 +36,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
  && mkdir -p /data-skel /config-skel
 
 # distroless/cc: glibc + libgcc + CA certificates, no shell, no package manager.
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 ARG RINGMASTER_VERSION
 LABEL org.opencontainers.image.title="ringmaster" \
       org.opencontainers.image.description="Voice commands from a smart ring: webhook, local transcription, Claude agent with MCP tools" \
