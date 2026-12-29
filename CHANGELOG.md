@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.21](https://github.com/lazzurs/ringmaster/compare/v0.1.20...v0.1.21) (2026-12-29)
+
+
+### Bug Fixes
+
+* **deps:** Bump the base-images group across 1 directory with 2 updates ([#69](https://github.com/lazzurs/ringmaster/issues/69)) ([de993c9](https://github.com/lazzurs/ringmaster/commit/de993c97366a6f951c8354f39fbf5a8d78bc2eb6))
+* **deps:** Bump the cargo-minor-and-patch group across 1 directory with 9 updates ([#70](https://github.com/lazzurs/ringmaster/issues/70)) ([442ba5e](https://github.com/lazzurs/ringmaster/commit/442ba5e7ae78d6d82d04bcaaa3d217fe644b4547))
+
 ## [0.1.20](https://github.com/lazzurs/ringmaster/compare/v0.1.19...v0.1.20) (2026-12-11)
 
 
